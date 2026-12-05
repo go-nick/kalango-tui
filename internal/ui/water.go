@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 	"time"
 
@@ -11,7 +12,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-// water is a field of braille dots flowing like water behind the whole interface.
+// water draws sound waves in braille dots behind the whole interface.
 // Idle, it drifts slowly in Electric blue; busy, it speeds up and brightens towards
 // Neon. Springs ease every change, so it never jumps.
 type water struct {
@@ -56,42 +57,77 @@ func (w *water) step(busy bool) {
 	w.t += w.speed / waterFPS
 }
 
-// level is the height of the water at dot (x, y): a few waves crossing each other.
-func (w *water) level(x, y float64) float64 {
+// wave is one sound wave: a thin line oscillating around its own baseline.
+type wave struct {
+	freq, speed, phase float64
+}
+
+var waveSet = []wave{
+	{freq: 0.11, speed: 1.0, phase: 0},
+	{freq: 0.07, speed: -0.7, phase: 1.7},
+	{freq: 0.15, speed: 1.3, phase: 3.1},
+	{freq: 0.09, speed: -1.1, phase: 4.4},
+}
+
+// waveSpacing is the distance between baselines, in dots (4 per row); maxAmp is the
+// loudest swing, busy and at the top of the envelope.
+const (
+	waveSpacing = 22
+	maxAmp      = 8
+)
+
+// trace returns where wave i crosses dot column x, its baseline and its amplitude.
+// An envelope swells and fades along the line, like a voice on an oscilloscope;
+// busy waves are louder.
+func (w *water) trace(i int, x float64) (y, base, amp float64) {
+	wv := waveSet[i%len(waveSet)]
 	t := w.t
-	v := math.Sin(x*0.22+t) +
-		math.Sin(y*0.45-t*0.7) +
-		math.Sin((x+y)*0.16+t*0.5) +
-		math.Sin(math.Hypot(x-float64(w.cols), y-float64(w.rows)*2)*0.28-t*1.3)
-	return v / 4
+	base = float64(i)*waveSpacing + waveSpacing/2
+	env := 0.55 + 0.45*math.Sin(x*0.025+t*0.35*wv.speed+wv.phase)
+	amp = (4 + 4*w.heat) * env
+	y = base + amp*math.Sin(x*wv.freq*(1+0.4*w.heat)-t*wv.speed*2+wv.phase)
+	return y, base, amp
 }
 
 // braille bit for each dot of a 2×4 cell
 var brailleBit = [4][2]rune{{0x01, 0x08}, {0x02, 0x10}, {0x04, 0x20}, {0x40, 0x80}}
 
-// resize makes the water cover the given number of cells.
+// resize makes the waves cover the given number of cells.
 func (w *water) resize(cols, rows int) {
 	w.cols, w.rows = cols, rows
 }
 
-// cell returns the dot pattern and colour of one cell, or ok=false if it's dry.
+// cell returns the dot pattern and colour of one cell, or ok=false if no wave passes.
 func (w *water) cell(cx, cy int) (r rune, rgb [3]int, ok bool) {
 	var bits rune
-	sum := 0.0
-	for dy := 0; dy < 4; dy++ {
+	level := 0.0
+	top := float64(cy * 4)
+	first := int(top/waveSpacing) - 1
+	for i := max(0, first); i <= first+2; i++ {
+		// Skip waves whose loudest swing can't reach this cell
+		if base := float64(i)*waveSpacing + waveSpacing/2; top+3 < base-maxAmp-1 || top > base+maxAmp+1 {
+			continue
+		}
 		for dx := 0; dx < 2; dx++ {
-			v := w.level(float64(cx*2+dx), float64(cy*4+dy))
-			sum += v
-			// Busy water is fuller
-			if v > 0.35-0.2*w.heat {
-				bits |= brailleBit[dy][dx]
+			x := float64(cx*2 + dx)
+			// The line between this dot column and the next, so steep parts stay joined
+			y0, base, amp := w.trace(i, x)
+			y1, _, _ := w.trace(i, x+1)
+			lo, hi := math.Min(y0, y1)-0.5, math.Max(y0, y1)+0.5
+			for dy := 0; dy < 4; dy++ {
+				if y := top + float64(dy); y >= lo && y <= hi {
+					bits |= brailleBit[dy][dx]
+					if amp > 0 {
+						level = (base - y0) / amp // -1 trough, 1 crest
+					}
+				}
 			}
 		}
 	}
 	if bits == 0 {
 		return 0, rgb, false
 	}
-	return 0x2800 + bits, w.color(cx, sum/8), true
+	return 0x2800 + bits, w.color(cx, level), true
 }
 
 // color shades a cell: deep blue in the troughs, Electric blue on the crests, and
@@ -99,11 +135,18 @@ func (w *water) cell(cx, cy int) (r rune, rgb [3]int, ok bool) {
 // dim, so text on top remains easy to read.
 func (w *water) color(cx int, level float64) [3]int {
 	depth := (level + 1) / 2 // 0..1
-	idle := mixRGB(rgbOf("#061640"), rgbOf("#1D4BC0"), depth)
+	idle := mixRGB(deepBlue, dimBlue, depth)
 	across := float64(cx) / float64(max(1, w.cols-1))
-	busy := mixRGB(rgbOf("#1D4BC0"), rgbOf("#2BD47F"), math.Min(1, across*0.7+depth*0.5))
+	busy := mixRGB(dimBlue, dimNeon, math.Min(1, across*0.7+depth*0.5))
 	return mixRGB(idle, busy, w.heat)
 }
+
+// The palette, dimmed for a background
+var (
+	deepBlue = rgbOf("#061640")
+	dimBlue  = rgbOf("#1D4BC0") // Electric blue
+	dimNeon  = rgbOf("#2BD47F") // Neon
+)
 
 func rgbOf(hex string) [3]int {
 	var c [3]int
@@ -158,7 +201,14 @@ func (w *water) under(screen string) string {
 			out.WriteString(ansi.Cut(line, prev, start))
 			for x := start; x < end; x++ {
 				if r, c, ok := w.cell(x, y); ok {
-					fmt.Fprintf(&out, "\x1b[38;2;%d;%d;%d;48;2;0;0;0m%c", c[0], c[1], c[2], r)
+					out.WriteString("\x1b[38;2;")
+					out.WriteString(strconv.Itoa(c[0]))
+					out.WriteByte(';')
+					out.WriteString(strconv.Itoa(c[1]))
+					out.WriteByte(';')
+					out.WriteString(strconv.Itoa(c[2]))
+					out.WriteString(";48;2;0;0;0m")
+					out.WriteRune(r)
 				} else {
 					out.WriteString("\x1b[48;2;0;0;0m ")
 				}
