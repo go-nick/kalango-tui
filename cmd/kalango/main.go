@@ -11,12 +11,19 @@ import (
 
 	"github.com/go-nick/kalango-tui/internal/inventory"
 	"github.com/go-nick/kalango-tui/internal/ui"
+	"github.com/go-nick/kalango-tui/internal/version"
 )
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "--list" {
-		list()
-		return
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "--list":
+			list()
+			return
+		case "--version":
+			fmt.Println(version.String())
+			return
+		}
 	}
 	if _, err := tea.NewProgram(ui.New(), tea.WithAltScreen(), tea.WithMouseCellMotion()).Run(); err != nil {
 		fmt.Fprintln(os.Stderr, "kalango:", err)
