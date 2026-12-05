@@ -55,6 +55,8 @@ var (
 	nameStyle    = lipgloss.NewStyle().Foreground(text)
 	verStyle     = lipgloss.NewStyle().Foreground(muted)
 	barStyle     = lipgloss.NewStyle().Foreground(neon)
+	okStyle      = lipgloss.NewStyle().Foreground(neon)
+	updateStyle  = lipgloss.NewStyle().Foreground(solar)
 )
 
 // gradient colours each rune of s from the neon to the electric blue.

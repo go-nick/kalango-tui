@@ -55,6 +55,8 @@ type Package struct {
 	Group         string // openSUSE's rpm group, e.g. System/Kernel
 	Summary       string
 	Repo          string
+	NewVersion    string // a newer version a repository offers, if any
+	Installed     bool   // false for kalango packages this machine doesn't have
 	InstallTime   time.Time
 	Category      Category
 	Reason        string // why it is in its category
@@ -83,7 +85,7 @@ var ErrLocked = errors.New("the package manager is busy: another zypper, YaST or
 
 // kalango's OBS project; packages built there are Core.
 const coreVendor = "home:go-nick"
-const coreRepo = "kalango"
+const coreRepoName = "kalango"
 
 // Load reads the installed packages and categorises them.
 func Load(ctx context.Context) (*Inventory, error) {
@@ -91,7 +93,7 @@ func Load(ctx context.Context) (*Inventory, error) {
 	if err != nil {
 		return nil, err
 	}
-	repos, offers, err := zypperRepos(ctx)
+	repos, offers, coreRepo, err := zypperRepos(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -109,8 +111,12 @@ func Load(ctx context.Context) (*Inventory, error) {
 	for i := range pkgs {
 		p := &pkgs[i]
 		p.Repo = repos[p.Name+" "+p.Version]
+		offer, hasOffer := offers[p.Name]
+		if hasOffer && offer.version != p.Version {
+			p.NewVersion = offer.version
+		}
 		if p.Repo == "" {
-			if offer, ok := offers[p.Name]; ok {
+			if hasOffer {
 				p.Repo = fmt.Sprintf("none for this version; %s has %s", offer.repo, offer.version)
 			} else {
 				p.Repo = "none: installed from a file, or dropped by openSUSE"
@@ -118,7 +124,7 @@ func Load(ctx context.Context) (*Inventory, error) {
 		}
 		p.UserInstalled = !auto[p.Name]
 		switch {
-		case strings.Contains(p.Vendor, coreVendor) || p.Repo == coreRepo:
+		case strings.Contains(p.Vendor, coreVendor) || p.Repo == coreRepoName:
 			p.Category, p.App = Core, true
 			p.Reason = "Built by kalango on OBS"
 		case p.Group == "System/Kernel" || p.Group == "System/Boot":
@@ -145,6 +151,19 @@ func Load(ctx context.Context) (*Inventory, error) {
 		}
 		if apps[p.Name] {
 			p.App = true
+		}
+	}
+	// kalango ships these; list the ones this machine doesn't have
+	installed := map[string]bool{}
+	for _, p := range pkgs {
+		installed[p.Name] = true
+	}
+	for name, o := range coreRepo {
+		if !installed[name] {
+			pkgs = append(pkgs, Package{
+				Name: name, Version: o.version, Repo: coreRepoName, Category: Core, App: true,
+				Reason: "kalango ships it, but it isn't installed on this machine",
+			})
 		}
 	}
 	sort.Slice(pkgs, func(i, j int) bool { return pkgs[i].Name < pkgs[j].Name })
@@ -176,23 +195,24 @@ func rpmPackages(ctx context.Context) ([]Package, error) {
 		secs, _ := strconv.ParseInt(f[4], 10, 64)
 		pkgs = append(pkgs, Package{
 			Name: f[0], Version: f[1], Arch: f[2], Vendor: f[3],
-			InstallTime: time.Unix(secs, 0), Group: f[5], Summary: f[6],
+			InstallTime: time.Unix(secs, 0), Group: f[5], Summary: f[6], Installed: true,
 		})
 	}
 	return pkgs, sc.Err()
 }
 
 // zypperRepos reads every package zypper knows, in one call. It returns the repository
-// that provides each installed "name version", and, per name, a repository offering
-// another version (for installed versions no repository has anymore).
-func zypperRepos(ctx context.Context) (map[string]string, map[string]offer, error) {
+// that provides each installed "name version"; per name, a repository offering another
+// version (an update, or a version no repository has anymore); and what the kalango
+// repository offers.
+func zypperRepos(ctx context.Context) (map[string]string, map[string]offer, map[string]offer, error) {
 	out, stderr, err := run(ctx, "zypper", "--no-refresh", "--xmlout", "--non-interactive",
 		"search", "--details", "--type", "package")
 	if bytes.Contains(out, []byte("System management is locked")) || bytes.Contains(stderr, []byte("System management is locked")) {
-		return nil, nil, ErrLocked
+		return nil, nil, nil, ErrLocked
 	}
 	if err != nil && len(out) == 0 {
-		return nil, nil, fmt.Errorf("zypper search: %v: %s", err, stderr)
+		return nil, nil, nil, fmt.Errorf("zypper search: %v: %s", err, stderr)
 	}
 	var doc struct {
 		Solvables []struct {
@@ -203,13 +223,17 @@ func zypperRepos(ctx context.Context) (map[string]string, map[string]offer, erro
 		} `xml:"search-result>solvable-list>solvable"`
 	}
 	if err := xml.Unmarshal(out, &doc); err != nil {
-		return nil, nil, fmt.Errorf("reading zypper's output: %v", err)
+		return nil, nil, nil, fmt.Errorf("reading zypper's output: %v", err)
 	}
 	repos := map[string]string{}
 	offers := map[string]offer{}
+	kalango := map[string]offer{}
 	for _, s := range doc.Solvables {
 		if s.Repository == "(System Packages)" {
 			continue
+		}
+		if s.Repository == coreRepoName && !strings.HasSuffix(s.Name, "-debuginfo") && !strings.HasSuffix(s.Name, "-debugsource") {
+			kalango[s.Name] = offer{s.Repository, s.Edition}
 		}
 		switch s.Status {
 		case "installed":
@@ -223,7 +247,7 @@ func zypperRepos(ctx context.Context) (map[string]string, map[string]offer, erro
 			}
 		}
 	}
-	return repos, offers, nil
+	return repos, offers, kalango, nil
 }
 
 // autoInstalled is zypper's record of packages pulled in as dependencies.
@@ -380,4 +404,31 @@ func owners(ctx context.Context, dirs []string) map[string]string {
 		}
 	}
 	return found
+}
+
+// Updates counts the packages in the given categories a repository has a different
+// version of, which is what an update would change.
+func (inv *Inventory) Updates(cats ...Category) int {
+	n := 0
+	for _, p := range inv.Packages {
+		for _, c := range cats {
+			if p.Category == c && p.NewVersion != "" {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+// LastChanged is when a package in the given categories was last installed or updated.
+func (inv *Inventory) LastChanged(cats ...Category) time.Time {
+	var last time.Time
+	for _, p := range inv.Packages {
+		for _, c := range cats {
+			if p.Category == c && p.InstallTime.After(last) {
+				last = p.InstallTime
+			}
+		}
+	}
+	return last
 }

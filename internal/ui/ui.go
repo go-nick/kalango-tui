@@ -31,17 +31,41 @@ func (delegate) Spacing() int                        { return 0 }
 func (delegate) Update(tea.Msg, *list.Model) tea.Cmd { return nil }
 func (delegate) Render(w io.Writer, m list.Model, index int, li list.Item) {
 	p := li.(item).p
-	width := m.Width() - 2
+	width := m.Width() - 4
+	mark := statusMark(p)
 	ver := verStyle.Render(" " + p.Version)
+	switch {
+	case !p.Installed:
+		ver = verStyle.Render(" not installed")
+	case p.NewVersion != "":
+		ver = updateStyle.Render(" " + p.Version + " → " + p.NewVersion)
+	}
 	name := p.Name
 	if lipgloss.Width(name)+lipgloss.Width(ver) > width {
 		ver = ""
 	}
+	nameS, bar := nameStyle, "  "
 	if index == m.Index() {
-		fmt.Fprint(w, barStyle.Render("▌ ")+selNameStyle.Render(name)+ver)
-		return
+		nameS, bar = selNameStyle, barStyle.Render("▌ ")
 	}
-	fmt.Fprint(w, "  "+nameStyle.Render(name)+ver)
+	if !p.Installed {
+		nameS = verStyle
+	}
+	fmt.Fprint(w, bar+mark+" "+nameS.Render(name)+ver)
+}
+
+// statusMark is the symbol before a package: ↑ when an update is waiting; for
+// kalango's own packages also ✓ up to date and ○ not installed.
+func statusMark(p inventory.Package) string {
+	switch {
+	case !p.Installed:
+		return verStyle.Render("○")
+	case p.NewVersion != "":
+		return updateStyle.Render("↑")
+	case p.Category == inventory.Core:
+		return okStyle.Render("✓")
+	}
+	return " "
 }
 
 type loadedMsg struct {
@@ -59,8 +83,10 @@ type Model struct {
 	inv        *inventory.Inventory
 	err        error
 	spinner    spinner.Model
-	lists      []list.Model
-	tab        int
+	lists      []list.Model // one per category, indexed by inventory.Category
+	section    int          // which section of the sidebar is open
+	sub        int          // which category within System
+	plan       *action      // a button's "what will happen" page, when open
 	all        bool
 	width      int
 	height     int
@@ -99,14 +125,37 @@ func fetchRequiredBy(name string) tea.Cmd {
 	}
 }
 
+// The sidebar: an overview, then what kalango covers, by who brought it.
+type section struct {
+	name  string
+	about string
+	cats  []inventory.Category // lists shown in this section
+	acts  []action
+}
+
+var sections = []section{
+	{name: "Overview", acts: []action{checkRelease, checkHealth, preview, update, install, remove, goBack}},
+	{name: "kalango", about: "What kalango builds and ships. kalango tests these together before each release.",
+		cats: []inventory.Category{inventory.Core}, acts: []action{checkRelease, checkHealth}},
+	{name: "System", about: "What openSUSE installed: the desktop, the boot chain and the system tools.",
+		cats: []inventory.Category{inventory.Base, inventory.Boot, inventory.System}, acts: []action{preview, update}},
+	{name: "Your apps", about: "What you installed on top. kalango doesn't test these, and never blocks them.",
+		cats: []inventory.Category{inventory.Extras}, acts: []action{install, remove}},
+	{name: "History", about: "Every update kalango ran, with the snapshots to go back to.",
+		acts: []action{goBack}},
+}
+
 var keys = struct {
-	next, prev, all, refresh, waves, quit key.Binding
+	next, prev, left, right, all, refresh, waves, back, quit key.Binding
 }{
-	next:    key.NewBinding(key.WithKeys("tab", "right", "l")),
-	prev:    key.NewBinding(key.WithKeys("shift+tab", "left", "h")),
+	next:    key.NewBinding(key.WithKeys("tab")),
+	prev:    key.NewBinding(key.WithKeys("shift+tab")),
+	left:    key.NewBinding(key.WithKeys("left")),
+	right:   key.NewBinding(key.WithKeys("right")),
 	all:     key.NewBinding(key.WithKeys("a")),
 	refresh: key.NewBinding(key.WithKeys("r")),
 	waves:   key.NewBinding(key.WithKeys("w")),
+	back:    key.NewBinding(key.WithKeys("esc", "enter")),
 	quit:    key.NewBinding(key.WithKeys("q", "ctrl+c")),
 }
 
@@ -126,7 +175,7 @@ func (m *Model) buildLists() {
 		l.DisableQuitKeybindings()
 		l.FilterInput.PromptStyle = lipgloss.NewStyle().Foreground(neon)
 		l.FilterInput.Cursor.Style = lipgloss.NewStyle().Foreground(neon)
-		l.Styles.NoItems = helpStyle.Padding(0, 2)
+		l.Styles.NoItems = helpStyle
 		l.Styles.TitleBar = lipgloss.NewStyle()
 		l.SetShowFilter(false) // shown only while filtering, so no blank line above the list
 		m.lists = append(m.lists, l)
@@ -134,45 +183,71 @@ func (m *Model) buildLists() {
 	m.resize()
 }
 
+// current is the category whose list is on screen, if the section has one.
+func (m Model) current() (inventory.Category, bool) {
+	cats := sections[m.section].cats
+	if len(cats) == 0 || len(m.lists) == 0 {
+		return 0, false
+	}
+	return cats[m.sub%len(cats)], true
+}
+
+func (m *Model) currentList() *list.Model {
+	c, ok := m.current()
+	if !ok {
+		return nil
+	}
+	return &m.lists[c]
+}
+
 // reselect moves the current list back to a package after a refresh, if it's still there.
 func (m *Model) reselect(name string) {
-	if name == "" || len(m.lists) == 0 {
+	l := m.currentList()
+	if name == "" || l == nil {
 		return
 	}
-	for i, it := range m.lists[m.tab].Items() {
+	for i, it := range l.Items() {
 		if it.(item).p.Name == name {
-			m.lists[m.tab].Select(i)
+			l.Select(i)
 			return
 		}
 	}
 }
 
-func (m *Model) resize() {
-	_, listW, h := m.layout()
-	for i := range m.lists {
-		m.lists[i].SetSize(listW-2, h-2)
-	}
+// Layout sizes
+const sidebarW = 23
+
+// body returns the inner width and height of the main pane.
+func (m Model) body() (int, int) {
+	w := m.width - sidebarW - 3 - 4 // gap, outer padding, border and padding
+	h := m.height - 5               // header, footer, border
+	return max(w, 20), max(h, 5)
 }
 
-// layout returns the detail width, the list width and the pane height.
-func (m Model) layout() (int, int, int) {
-	listW := m.width * 2 / 5
-	if listW < 28 {
-		listW = 28
+// listArea returns the list width, the detail width and their height.
+func (m Model) listArea() (int, int, int) {
+	w, h := m.body()
+	listW := max(w*2/5, 24)
+	top := 3 // about, buttons, blank
+	if len(sections[m.section].cats) > 1 {
+		top += 2 // sub-tabs and a blank line
 	}
-	detailW := m.width - listW - 5 // outer padding and the gap between panes
-	h := m.height - 7              // header, tabs, footer
-	if h < 5 {
-		h = 5
+	return listW, w - listW - 3, max(h-top, 3)
+}
+
+func (m *Model) resize() {
+	listW, _, h := m.listArea()
+	for i := range m.lists {
+		m.lists[i].SetSize(listW, h)
 	}
-	return detailW, listW, h
 }
 
 func (m Model) selected() (inventory.Package, bool) {
-	if len(m.lists) == 0 {
+	c, ok := m.current()
+	if !ok {
 		return inventory.Package{}, false
 	}
-	it, ok := m.lists[m.tab].SelectedItem().(item)
+	it, ok := m.lists[c].SelectedItem().(item)
 	return it.p, ok
 }
 
@@ -218,6 +293,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case tea.MouseMsg:
+		// Click a section in the sidebar: rows start below the header and the border
+		if m.inv != nil && m.plan == nil && msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft && msg.X <= sidebarW+1 {
+			if row := msg.Y - 3; row >= 0 && row < len(sections) {
+				m.openSection(row)
+				return m, m.requiredByCmd()
+			}
+		}
+		return m, nil
+
 	case tea.KeyMsg:
 		if m.inv == nil {
 			if key.Matches(msg, keys.quit) {
@@ -225,16 +310,38 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
-		filtering := m.lists[m.tab].FilterState() == list.Filtering
-		if !filtering {
+		// A button's plan is open: only going back or quitting
+		if m.plan != nil {
+			switch {
+			case key.Matches(msg, keys.back):
+				m.plan = nil
+			case key.Matches(msg, keys.quit):
+				return m, tea.Quit
+			}
+			return m, nil
+		}
+		l := m.currentList()
+		if l == nil || l.FilterState() != list.Filtering {
 			switch {
 			case key.Matches(msg, keys.quit):
 				return m, tea.Quit
+			case len(msg.String()) == 1 && msg.String() >= "1" && msg.String() <= fmt.Sprint(len(sections)):
+				m.openSection(int(msg.String()[0] - '1'))
+				return m, m.requiredByCmd()
 			case key.Matches(msg, keys.next):
-				m.tab = (m.tab + 1) % len(m.lists)
+				m.section, m.sub = (m.section+1)%len(sections), 0
+				m.resize()
 				return m, m.requiredByCmd()
 			case key.Matches(msg, keys.prev):
-				m.tab = (m.tab + len(m.lists) - 1) % len(m.lists)
+				m.section, m.sub = (m.section+len(sections)-1)%len(sections), 0
+				m.resize()
+				return m, m.requiredByCmd()
+			case key.Matches(msg, keys.right) && len(sections[m.section].cats) > 1:
+				m.sub = (m.sub + 1) % len(sections[m.section].cats)
+				return m, m.requiredByCmd()
+			case key.Matches(msg, keys.left) && len(sections[m.section].cats) > 1:
+				n := len(sections[m.section].cats)
+				m.sub = (m.sub + n - 1) % n
 				return m, m.requiredByCmd()
 			case key.Matches(msg, keys.refresh):
 				if !m.refreshing {
@@ -245,21 +352,39 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case key.Matches(msg, keys.waves):
 				m.water.toggle()
 				return m, nil
-			case key.Matches(msg, keys.all):
+			case key.Matches(msg, keys.all) && l != nil:
 				m.all = !m.all
 				m.buildLists()
 				return m, m.requiredByCmd()
 			}
+			// A button of this section
+			for _, a := range sections[m.section].acts {
+				if msg.String() == a.key {
+					a := a
+					m.plan = &a
+					return m, nil
+				}
+			}
+		}
+		if l == nil {
+			return m, nil
 		}
 	}
 
-	if len(m.lists) == 0 {
+	l := m.currentList()
+	if l == nil {
 		return m, nil
 	}
 	var cmd tea.Cmd
-	m.lists[m.tab], cmd = m.lists[m.tab].Update(msg)
-	m.lists[m.tab].SetShowFilter(m.lists[m.tab].FilterState() != list.Unfiltered)
+	*l, cmd = l.Update(msg)
+	l.SetShowFilter(l.FilterState() != list.Unfiltered)
 	return m, tea.Batch(cmd, m.requiredByCmd())
+}
+
+// openSection switches the main pane to section i.
+func (m *Model) openSection(i int) {
+	m.section, m.sub = i, 0
+	m.resize()
 }
 
 func (m Model) requiredByCmd() tea.Cmd {
@@ -267,7 +392,7 @@ func (m Model) requiredByCmd() tea.Cmd {
 	if !ok {
 		return nil
 	}
-	if _, done := m.requiredBy[p.Name]; done {
+	if _, done := m.requiredBy[p.Name]; done || !p.Installed {
 		return nil
 	}
 	return fetchRequiredBy(p.Name)
@@ -280,7 +405,7 @@ func (m Model) busy() bool {
 	if (m.inv == nil && m.err == nil) || m.refreshing {
 		return true
 	}
-	if p, ok := m.selected(); ok {
+	if p, ok := m.selected(); ok && p.Installed {
 		_, done := m.requiredBy[p.Name]
 		return !done
 	}
@@ -290,74 +415,237 @@ func (m Model) busy() bool {
 func (m Model) header() string {
 	title := gradient(wordmark)
 	sub := subtitleStyle.Render("what's on this machine")
-	return lipgloss.NewStyle().Padding(1, 2, 0, 2).Render(title + "   " + sub)
-}
-
-func (m Model) tabs() string {
-	var parts []string
-	for i, c := range inventory.Categories {
-		n := len(m.inv.In(c, m.all))
-		label := fmt.Sprintf("%s %s", c, countStyle.Render(fmt.Sprint(n)))
-		if i == m.tab {
-			label = fmt.Sprintf("%s %d", c, n)
-			parts = append(parts, activeTabStyle.Render(label))
-			continue
-		}
-		parts = append(parts, tabStyle.Render(label))
-	}
-	mode := helpStyle.Render("  apps")
-	if m.all {
-		mode = reasonStyle.Render("  every package")
-	}
+	state := ""
 	switch {
 	case m.refreshing:
-		mode += helpStyle.Render("  ·  ") + keyStyle.Render(m.spinner.View()+" refreshing…")
+		state = keyStyle.Render(m.spinner.View() + " refreshing…")
 	case m.status != "":
-		mode += helpStyle.Render("  ·  ") + errorStyle.Render("refresh failed: "+m.status)
+		state = errorStyle.Render("refresh failed: " + m.status)
 	case !m.loadedAt.IsZero():
-		mode += helpStyle.Render("  ·  read at " + m.loadedAt.Format("15:04:05"))
+		state = helpStyle.Render("read at " + m.loadedAt.Format("15:04:05"))
 	}
-	return lipgloss.NewStyle().Padding(0, 2).Render(lipgloss.JoinHorizontal(lipgloss.Bottom, append(parts, mode)...))
+	return lipgloss.NewStyle().Padding(1, 2, 0, 2).Render(title + "   " + sub + "      " + state)
 }
 
-func (m Model) detail(width, height int) string {
+func (m Model) sidebar(height int) string {
+	var rows []string
+	for i, s := range sections {
+		count := ""
+		switch s.name {
+		case "kalango":
+			installed, all := m.coreCounts()
+			count = fmt.Sprintf("%d/%d", installed, all)
+		case "Your apps":
+			count = fmt.Sprint(len(m.inv.In(s.cats[0], false)))
+		case "System":
+			count = "↑" + fmt.Sprint(m.inv.Updates(inventory.Base, inventory.Boot, inventory.System))
+		}
+		num := keyStyle.Render(fmt.Sprint(i+1)) + " "
+		name := lipgloss.NewStyle().Width(sidebarW - 14).Render(s.name)
+		if i == m.section {
+			rows = append(rows, barStyle.Render("▌ ")+num+selNameStyle.Render(name)+countStyle.Render(fmt.Sprintf("%6s", count)))
+			continue
+		}
+		rows = append(rows, "  "+num+nameStyle.Render(name)+countStyle.Render(fmt.Sprintf("%6s", count)))
+	}
+	return paneStyle.Width(sidebarW - 2).Height(height).Render(strings.Join(rows, "\n"))
+}
+
+// button draws a key cap and a label: [u] Update…
+func button(a action) string {
+	return keyStyle.Render("["+a.key+"]") + " " + valueStyle.Render(a.label)
+}
+
+func (m Model) overview(width int) string {
+	ago := func(t time.Time) string {
+		if t.IsZero() {
+			return "never"
+		}
+		days := int(time.Since(t).Hours() / 24)
+		switch days {
+		case 0:
+			return t.Format("2006-01-02") + " (today)"
+		case 1:
+			return t.Format("2006-01-02") + " (yesterday)"
+		}
+		return fmt.Sprintf("%s (%d days ago)", t.Format("2006-01-02"), days)
+	}
+	sys := []inventory.Category{inventory.Base, inventory.Boot, inventory.System}
+	type card struct {
+		title, state string
+		acts         []action
+	}
+	cards := []card{
+		{"kalango", m.coreState(),
+			[]action{checkRelease, checkHealth}},
+		{"System", fmt.Sprintf("%s waiting · last changed %s", plural(m.inv.Updates(sys...), "update"), ago(m.inv.LastChanged(sys...))),
+			[]action{preview, update}},
+		{"Your apps", fmt.Sprintf("%d installed by you · %s waiting", len(m.inv.In(inventory.Extras, false)), plural(m.inv.Updates(inventory.Extras), "update")),
+			[]action{install, remove}},
+		{"History", "no updates through kalango yet",
+			[]action{goBack}},
+	}
+	indent := lipgloss.NewStyle().PaddingLeft(13)
+	var out []string
+	for _, c := range cards {
+		out = append(out, titleStyle.Width(13).Render(c.title)+valueStyle.Render(c.state))
+		for _, a := range c.acts {
+			out = append(out, indent.Render(button(a)))
+			out = append(out, indent.Render("    "+helpStyle.Width(width-17).Render(a.explain)))
+		}
+		out = append(out, "")
+	}
+	return strings.Join(out, "\n")
+}
+
+// planView is a button's page: what will happen, how to undo it, and for now that
+// it isn't available yet.
+func (m Model) planView(a action, width int) string {
+	var steps []string
+	for i, s := range a.steps {
+		steps = append(steps, lipgloss.JoinHorizontal(lipgloss.Top, keyStyle.Width(3).Render(fmt.Sprintf("%d.", i+1)), valueStyle.Width(width-3).Render(s)))
+	}
+	return strings.Join([]string{
+		titleStyle.Render(a.label),
+		subtitleStyle.Width(width).Render(a.explain),
+		"",
+		labelStyle.Width(width).Render("What will happen"),
+		strings.Join(steps, "\n"),
+		"",
+		labelStyle.Width(width).Render("How to undo it"),
+		valueStyle.Width(width).Render(a.undo),
+		"",
+		reasonStyle.Width(width).Render("Not available yet: this is how it will work. This version doesn't run it."),
+		"",
+		helpStyle.Render("esc to go back"),
+	}, "\n")
+}
+
+func (m Model) subTabs() string {
+	var parts []string
+	for i, c := range sections[m.section].cats {
+		label := fmt.Sprintf("%s %d", c, len(m.inv.In(c, m.all)))
+		if i == m.sub%len(sections[m.section].cats) {
+			parts = append(parts, activeTabStyle.UnsetBorderStyle().Render(label))
+			continue
+		}
+		parts = append(parts, tabStyle.UnsetBorderStyle().Render(label))
+	}
+	return lipgloss.JoinHorizontal(lipgloss.Top, parts...)
+}
+
+func (m Model) detail(width int) string {
 	p, ok := m.selected()
 	if !ok {
-		return paneStyle.Width(width - 2).Height(height - 2).Render(helpStyle.Render("Nothing here"))
+		return helpStyle.Render("Nothing here")
 	}
 	row := func(label, value string) string {
-		return labelStyle.Render(label) + valueStyle.Width(width-18).Render(value)
+		return labelStyle.Render(label) + valueStyle.Width(max(width-12, 10)).Render(value)
+	}
+	status := okStyle.Render("Up to date")
+	switch {
+	case !p.Installed:
+		status = updateStyle.Render("Not installed. kalango ships " + p.Version)
+	case p.NewVersion != "":
+		status = updateStyle.Render("Update available: " + p.NewVersion)
+	case p.Category != inventory.Core && strings.HasPrefix(p.Repo, "none"):
+		status = helpStyle.Render("No repository offers it")
 	}
 	lines := []string{
 		titleStyle.Render(p.Name),
-		subtitleStyle.Width(width - 6).Render(p.Summary),
+		subtitleStyle.Width(width).Render(p.Summary),
 		"",
-		row("Version", p.Version+" ("+p.Arch+")"),
+		labelStyle.Render("Status") + status,
+		row("Version", strings.TrimSuffix(p.Version+" ("+p.Arch+")", " ()")),
 		row("Repository", p.Repo),
-		row("Vendor", p.Vendor),
-		row("Installed", p.InstallTime.Format("2006-01-02 15:04")),
+	}
+	if p.Installed {
+		lines = append(lines, row("Vendor", p.Vendor), row("Installed", p.InstallTime.Format("2006-01-02 15:04")))
+	}
+	lines = append(lines,
 		"",
 		labelStyle.Render("Why here"),
-		reasonStyle.Width(width - 6).Render(p.Reason),
+		reasonStyle.Width(width).Render(p.Reason),
 		"",
 		labelStyle.Render("Needed by"),
-	}
-	if names, done := m.requiredBy[p.Name]; !done {
+	)
+	if !p.Installed {
+		lines = append(lines, helpStyle.Render("not installed"))
+	} else if names, done := m.requiredBy[p.Name]; !done {
 		lines = append(lines, helpStyle.Render(m.spinner.View()+" asking rpm…"))
 	} else if len(names) == 0 {
 		lines = append(lines, helpStyle.Render("nothing installed depends on it"))
 	} else {
-		lines = append(lines, valueStyle.Width(width-6).Render(strings.Join(names, ", ")))
+		lines = append(lines, valueStyle.Width(width).Render(strings.Join(names, ", ")))
 	}
-	body := lipgloss.NewStyle().MaxHeight(height - 2).Render(strings.Join(lines, "\n"))
-	return paneStyle.Width(width - 2).Height(height - 2).Render(body)
+	return strings.Join(lines, "\n")
+}
+
+// page is the main pane for the open section.
+func (m Model) page() string {
+	width, height := m.body()
+	s := sections[m.section]
+	var content string
+	switch {
+	case m.plan != nil:
+		content = m.planView(*m.plan, width)
+	case s.name == "Overview":
+		content = m.overview(width)
+	default:
+		var buttons []string
+		for _, a := range s.acts {
+			buttons = append(buttons, button(a))
+		}
+		top := []string{subtitleStyle.Width(width).Render(s.about), strings.Join(buttons, "    "), ""}
+		if len(s.cats) > 1 {
+			top = append(top, m.subTabs(), "")
+		}
+		var body string
+		if l := m.currentList(); l != nil {
+			listW, detailW, h := m.listArea()
+			listCol := lipgloss.NewStyle().Width(listW).Height(h).Render(l.View())
+			divider := helpStyle.Render(strings.TrimSuffix(strings.Repeat(" ┊ \n", h), "\n"))
+			detailCol := lipgloss.NewStyle().Width(detailW).Height(h).MaxHeight(h).Render(m.detail(detailW))
+			body = lipgloss.JoinHorizontal(lipgloss.Top, listCol, divider, detailCol)
+		} else {
+			body = helpStyle.Width(width).Render("No updates yet. After kalango's first update, it shows here with the snapshots taken before and after it.")
+		}
+		content = strings.Join(top, "\n") + "\n" + body
+	}
+	content = lipgloss.NewStyle().Width(width).Height(height).MaxHeight(height).Render(content)
+	return focusedPaneStyle.Render(content)
 }
 
 func (m Model) footer() string {
 	k := func(keys, what string) string { return keyStyle.Render(keys) + " " + helpStyle.Render(what) }
-	return lipgloss.NewStyle().Padding(0, 2).Render(strings.Join([]string{
-		k("tab/←→", "category"), k("↑↓", "move"), k("/", "filter"), k("a", "apps / every package"), k("r", "refresh"), k("w", "waves: "+m.water.mode.String()), k("q", "quit"),
-	}, helpStyle.Render("  ·  ")))
+	var parts []string
+	if m.plan != nil {
+		parts = []string{k("esc", "go back"), k("q", "quit")}
+	} else {
+		parts = []string{k("1–"+fmt.Sprint(len(sections))+" or tab", "sections"), k("letters", "run a button")}
+		if len(sections[m.section].cats) > 1 {
+			parts = append(parts, k("←→", strings.Join(catNames(sections[m.section].cats), " / ")))
+		}
+		if len(sections[m.section].cats) > 0 {
+			parts = append(parts, k("↑↓", "move"), k("/", "filter"), k("a", "all packages"))
+		}
+		parts = append(parts, k("r", "refresh"), k("w", "waves: "+m.water.mode.String()), k("q", "quit"))
+	}
+	// Narrow terminal: drop the least needed hints, keep quit
+	line := strings.Join(parts, helpStyle.Render("  ·  "))
+	for lipgloss.Width(line) > m.width-4 && len(parts) > 2 {
+		parts = append(parts[:len(parts)-2], parts[len(parts)-1])
+		line = strings.Join(parts, helpStyle.Render("  ·  "))
+	}
+	return lipgloss.NewStyle().Padding(0, 2).Render(line)
+}
+
+func catNames(cats []inventory.Category) []string {
+	var names []string
+	for _, c := range cats {
+		names = append(names, c.String())
+	}
+	return names
 }
 
 // View draws the interface over the water.
@@ -369,9 +657,6 @@ func (m Model) View() string {
 }
 
 func (m Model) screen() string {
-	if m.width == 0 {
-		return ""
-	}
 	page := lipgloss.NewStyle().Width(m.width).Height(m.height).Background(black)
 	switch {
 	case m.err != nil:
@@ -384,9 +669,40 @@ func (m Model) screen() string {
 		wait := fmt.Sprintf("%s asking zypper and rpm what's installed… %s", m.spinner.View(), helpStyle.Render(time.Since(m.started).Truncate(time.Second).String()))
 		return page.Render(m.header() + "\n\n" + lipgloss.NewStyle().Padding(0, 2).Render(wait))
 	}
-	detailW, listW, h := m.layout()
-	listPane := focusedPaneStyle.Width(listW - 2).Height(h - 2).Render(m.lists[m.tab].View())
-	body := lipgloss.JoinHorizontal(lipgloss.Top, listPane, " ", m.detail(detailW, h))
+	_, height := m.body()
+	body := lipgloss.JoinHorizontal(lipgloss.Top, m.sidebar(height), " ", m.page())
 	return page.Render(lipgloss.JoinVertical(lipgloss.Left,
-		m.header(), "", m.tabs(), lipgloss.NewStyle().Padding(0, 2).Render(body), m.footer()))
+		m.header(), lipgloss.NewStyle().Padding(0, 1).Render(body), m.footer()))
+}
+
+// coreCounts is how many of kalango's packages are installed, out of all it ships.
+func (m Model) coreCounts() (installed, all int) {
+	for _, p := range m.inv.In(inventory.Core, true) {
+		all++
+		if p.Installed {
+			installed++
+		}
+	}
+	return installed, all
+}
+
+// coreState sums up kalango's own packages in one line.
+func (m Model) coreState() string {
+	installed, all := m.coreCounts()
+	state := fmt.Sprintf("%d of %d apps kalango ships are installed", installed, all)
+	if n := m.inv.Updates(inventory.Core); n > 0 {
+		return state + updateStyle.Render(" · "+plural(n, "update")+" waiting")
+	}
+	if installed == all {
+		state += " · " + okStyle.Render("all up to date")
+	}
+	return state + " · no kalango release on this machine yet"
+}
+
+// plural writes "1 update", "2 updates".
+func plural(n int, word string) string {
+	if n == 1 {
+		return "1 " + word
+	}
+	return fmt.Sprintf("%d %ss", n, word)
 }

@@ -18,7 +18,7 @@ func main() {
 		list()
 		return
 	}
-	if _, err := tea.NewProgram(ui.New(), tea.WithAltScreen()).Run(); err != nil {
+	if _, err := tea.NewProgram(ui.New(), tea.WithAltScreen(), tea.WithMouseCellMotion()).Run(); err != nil {
 		fmt.Fprintln(os.Stderr, "kalango:", err)
 		os.Exit(1)
 	}
