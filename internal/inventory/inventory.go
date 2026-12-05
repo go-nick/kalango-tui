@@ -24,10 +24,12 @@ type Category int
 const (
 	Core   Category = iota // built by kalango on OBS
 	Base                   // brought by openSUSE: patterns and their contents, dependencies
+	Boot                   // kernel, drivers, firmware, bootloader
+	System                 // system tools the installer chose for this machine
 	Extras                 // asked for by the user, in no pattern
 )
 
-var Categories = []Category{Core, Base, Extras}
+var Categories = []Category{Core, Base, Boot, System, Extras}
 
 func (c Category) String() string {
 	switch c {
@@ -35,6 +37,10 @@ func (c Category) String() string {
 		return "Core"
 	case Base:
 		return "Base"
+	case Boot:
+		return "Boot"
+	case System:
+		return "System"
 	default:
 		return "Extras"
 	}
@@ -46,6 +52,7 @@ type Package struct {
 	Version       string
 	Arch          string
 	Vendor        string
+	Group         string // openSUSE's rpm group, e.g. System/Kernel
 	Summary       string
 	Repo          string
 	InstallTime   time.Time
@@ -97,6 +104,7 @@ func Load(ctx context.Context) (*Inventory, error) {
 		return nil, err
 	}
 	apps := desktopPackages(ctx)
+	bootOwners := owners(ctx, bootDirs)
 
 	for i := range pkgs {
 		p := &pkgs[i]
@@ -113,15 +121,21 @@ func Load(ctx context.Context) (*Inventory, error) {
 		case strings.Contains(p.Vendor, coreVendor) || p.Repo == coreRepo:
 			p.Category, p.App = Core, true
 			p.Reason = "Built by kalango on OBS"
+		case p.Group == "System/Kernel" || p.Group == "System/Boot":
+			p.Category, p.App = Boot, true
+			p.Reason = "openSUSE files it under " + p.Group
+		case bootOwners[p.Name] != "":
+			p.Category, p.App = Boot, true
+			p.Reason = "Owns files in " + bootOwners[p.Name]
+		case installerPick(p.Name):
+			p.Category, p.App = System, true
+			p.Reason = "A system tool openSUSE sets up for this machine: storage, network, snapshots, firewall, time, drivers. They can't be told apart from other packages, so kalango keeps a list of them"
 		case strings.HasPrefix(p.Name, "patterns-"):
 			p.Category = Base
 			p.Reason = "An openSUSE pattern: a set of packages chosen at install time"
 		case inPattern[p.Name]:
 			p.Category = Base
 			p.Reason = "Part of an installed openSUSE pattern"
-		case installerPick(p.Name):
-			p.Category = Base
-			p.Reason = "Chosen by the openSUSE installer for this machine: kernel, boot, storage, network or hardware drivers. zypper records it as asked for, like your own picks"
 		case p.UserInstalled:
 			p.Category, p.App = Extras, true
 			p.Reason = "You asked for it, and no installed openSUSE pattern includes it"
@@ -148,21 +162,21 @@ func run(ctx context.Context, name string, args ...string) ([]byte, []byte, erro
 
 func rpmPackages(ctx context.Context) ([]Package, error) {
 	out, stderr, err := run(ctx, "rpm", "-qa", "--qf",
-		"%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}\t%{VENDOR}\t%{INSTALLTIME}\t%{SUMMARY}\n")
+		"%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}\t%{VENDOR}\t%{INSTALLTIME}\t%{GROUP}\t%{SUMMARY}\n")
 	if err != nil {
 		return nil, fmt.Errorf("rpm -qa: %v: %s", err, stderr)
 	}
 	var pkgs []Package
 	sc := bufio.NewScanner(bytes.NewReader(out))
 	for sc.Scan() {
-		f := strings.SplitN(sc.Text(), "\t", 6)
-		if len(f) < 6 || f[0] == "gpg-pubkey" {
+		f := strings.SplitN(sc.Text(), "\t", 7)
+		if len(f) < 7 || f[0] == "gpg-pubkey" {
 			continue
 		}
 		secs, _ := strconv.ParseInt(f[4], 10, 64)
 		pkgs = append(pkgs, Package{
 			Name: f[0], Version: f[1], Arch: f[2], Vendor: f[3],
-			InstallTime: time.Unix(secs, 0), Summary: f[5],
+			InstallTime: time.Unix(secs, 0), Group: f[5], Summary: f[6],
 		})
 	}
 	return pkgs, sc.Err()
@@ -323,20 +337,47 @@ func firstField(s string) string {
 	return ""
 }
 
-// installerPick reports packages the openSUSE installer adds for the machine itself.
+// installerPick reports system tools the openSUSE installer adds for the machine itself.
+// Their rpm groups are too mixed to detect them, so this list stays by hand.
 // zypper marks them as asked for, so without this they'd look like the user's own picks.
 func installerPick(name string) bool {
-	for _, prefix := range []string{"kernel-", "nvidia-", "grub2", "shim", "systemd-boot", "sdbootutil", "dracut", "openSUSE-release"} {
+	for _, prefix := range []string{"nvidia-", "sdbootutil", "dracut", "openSUSE-release"} {
 		if strings.HasPrefix(name, prefix) {
 			return true
 		}
 	}
 	switch name {
 	case "NetworkManager", "snapper", "btrfsprogs", "device-mapper", "cryptsetup", "e2fsprogs",
-		"dosfstools", "nvme-cli", "chrony", "firewalld", "irqbalance", "kexec-tools", "numactl", "glibc":
+		"dosfstools", "nvme-cli", "chrony", "firewalld", "irqbalance", "numactl":
 		return true
 	}
 	return false
 }
 
 type offer struct{ repo, version string }
+
+// bootDirs hold the boot chain: kernel and its modules, firmware, bootloaders.
+var bootDirs = []string{"/boot", "/usr/lib/modules", "/usr/lib/firmware", "/usr/share/efi", "/usr/lib/systemd/boot"}
+
+// owners maps each package owning something directly inside dirs to the first such dir.
+func owners(ctx context.Context, dirs []string) map[string]string {
+	found := map[string]string{}
+	for _, dir := range dirs {
+		entries, _ := filepath.Glob(filepath.Join(dir, "*"))
+		if len(entries) == 0 {
+			continue
+		}
+		args := append([]string{"-qf", "--qf", "%{NAME}\n"}, entries...)
+		out, _, _ := run(ctx, "rpm", args...)
+		for _, name := range strings.Split(string(out), "\n") {
+			// "filesystem" owns the directories themselves
+			if name == "" || name == "filesystem" || strings.Contains(name, " ") {
+				continue
+			}
+			if _, seen := found[name]; !seen {
+				found[name] = dir
+			}
+		}
+	}
+	return found
+}
