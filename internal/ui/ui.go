@@ -67,6 +67,9 @@ type Model struct {
 	requiredBy map[string][]string
 	started    time.Time
 	water      water
+	refreshing bool      // reloading on request, with the old list still shown
+	loadedAt   time.Time // when the inventory was last read
+	status     string    // a problem with the last refresh
 }
 
 // New returns the app, which starts by loading the inventory.
@@ -97,12 +100,13 @@ func fetchRequiredBy(name string) tea.Cmd {
 }
 
 var keys = struct {
-	next, prev, all, quit key.Binding
+	next, prev, all, refresh, quit key.Binding
 }{
-	next: key.NewBinding(key.WithKeys("tab", "right", "l")),
-	prev: key.NewBinding(key.WithKeys("shift+tab", "left", "h")),
-	all:  key.NewBinding(key.WithKeys("a")),
-	quit: key.NewBinding(key.WithKeys("q", "ctrl+c")),
+	next:    key.NewBinding(key.WithKeys("tab", "right", "l")),
+	prev:    key.NewBinding(key.WithKeys("shift+tab", "left", "h")),
+	all:     key.NewBinding(key.WithKeys("a")),
+	refresh: key.NewBinding(key.WithKeys("r")),
+	quit:    key.NewBinding(key.WithKeys("q", "ctrl+c")),
 }
 
 func (m *Model) buildLists() {
@@ -127,6 +131,19 @@ func (m *Model) buildLists() {
 		m.lists = append(m.lists, l)
 	}
 	m.resize()
+}
+
+// reselect moves the current list back to a package after a refresh, if it's still there.
+func (m *Model) reselect(name string) {
+	if name == "" || len(m.lists) == 0 {
+		return
+	}
+	for i, it := range m.lists[m.tab].Items() {
+		if it.(item).p.Name == name {
+			m.lists[m.tab].Select(i)
+			return
+		}
+	}
 }
 
 func (m *Model) resize() {
@@ -167,9 +184,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case loadedMsg:
-		m.inv, m.err = msg.inv, msg.err
+		m.refreshing = false
+		if msg.err != nil && m.inv != nil {
+			// Keep showing the old list; say why it couldn't be refreshed
+			m.status = msg.err.Error()
+			return m, nil
+		}
+		previous, _ := m.selected()
+		m.inv, m.err, m.status = msg.inv, msg.err, ""
 		if m.err == nil {
+			m.loadedAt = time.Now()
+			m.requiredBy = map[string][]string{}
 			m.buildLists()
+			m.reselect(previous.Name)
 			return m, m.requiredByCmd()
 		}
 		return m, nil
@@ -183,7 +210,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case spinner.TickMsg:
-		if m.inv == nil && m.err == nil {
+		if (m.inv == nil && m.err == nil) || m.refreshing {
 			var cmd tea.Cmd
 			m.spinner, cmd = m.spinner.Update(msg)
 			return m, cmd
@@ -208,6 +235,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case key.Matches(msg, keys.prev):
 				m.tab = (m.tab + len(m.lists) - 1) % len(m.lists)
 				return m, m.requiredByCmd()
+			case key.Matches(msg, keys.refresh):
+				if !m.refreshing {
+					m.refreshing, m.status = true, ""
+					return m, tea.Batch(load, m.spinner.Tick)
+				}
+				return m, nil
 			case key.Matches(msg, keys.all):
 				m.all = !m.all
 				m.buildLists()
@@ -240,7 +273,7 @@ const wordmark = "k a l a n g o"
 
 // busy is true while kalango is waiting on zypper or rpm.
 func (m Model) busy() bool {
-	if m.inv == nil && m.err == nil {
+	if (m.inv == nil && m.err == nil) || m.refreshing {
 		return true
 	}
 	if p, ok := m.selected(); ok {
@@ -271,6 +304,14 @@ func (m Model) tabs() string {
 	mode := helpStyle.Render("  apps")
 	if m.all {
 		mode = reasonStyle.Render("  every package")
+	}
+	switch {
+	case m.refreshing:
+		mode += helpStyle.Render("  ·  ") + keyStyle.Render(m.spinner.View()+" refreshing…")
+	case m.status != "":
+		mode += helpStyle.Render("  ·  ") + errorStyle.Render("refresh failed: "+m.status)
+	case !m.loadedAt.IsZero():
+		mode += helpStyle.Render("  ·  read at " + m.loadedAt.Format("15:04:05"))
 	}
 	return lipgloss.NewStyle().Padding(0, 2).Render(lipgloss.JoinHorizontal(lipgloss.Bottom, append(parts, mode)...))
 }
@@ -311,7 +352,7 @@ func (m Model) detail(width, height int) string {
 func (m Model) footer() string {
 	k := func(keys, what string) string { return keyStyle.Render(keys) + " " + helpStyle.Render(what) }
 	return lipgloss.NewStyle().Padding(0, 2).Render(strings.Join([]string{
-		k("tab/←→", "category"), k("↑↓", "move"), k("/", "filter"), k("a", "apps / every package"), k("q", "quit"),
+		k("tab/←→", "category"), k("↑↓", "move"), k("/", "filter"), k("a", "apps / every package"), k("r", "refresh"), k("q", "quit"),
 	}, helpStyle.Render("  ·  ")))
 }
 
