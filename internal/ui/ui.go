@@ -74,7 +74,7 @@ func New() Model {
 	s := spinner.New()
 	s.Spinner = spinner.MiniDot
 	s.Style = lipgloss.NewStyle().Foreground(neon)
-	return Model{spinner: s, requiredBy: map[string][]string{}, started: time.Now(), water: newWater(waterCols, waterRows)}
+	return Model{spinner: s, requiredBy: map[string][]string{}, started: time.Now(), water: newWater(0, 0)}
 }
 
 func (m Model) Init() tea.Cmd {
@@ -143,7 +143,7 @@ func (m Model) layout() (int, int, int) {
 		listW = 28
 	}
 	detailW := m.width - listW - 5 // outer padding and the gap between panes
-	h := m.height - 10             // header, tabs, footer
+	h := m.height - 7              // header, tabs, footer
 	if h < 5 {
 		h = 5
 	}
@@ -162,6 +162,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
+		m.water.resize(msg.Width, msg.Height)
 		m.resize()
 		return m, nil
 
@@ -237,12 +238,6 @@ func (m Model) requiredByCmd() tea.Cmd {
 
 const wordmark = "k a l a n g o"
 
-// size of the water in the top-right corner, in cells
-const (
-	waterCols = 24
-	waterRows = 3
-)
-
 // busy is true while kalango is waiting on zypper or rpm.
 func (m Model) busy() bool {
 	if m.inv == nil && m.err == nil {
@@ -258,8 +253,7 @@ func (m Model) busy() bool {
 func (m Model) header() string {
 	title := gradient(wordmark)
 	sub := subtitleStyle.Render("what's on this machine")
-	left := lipgloss.NewStyle().Width(max(0, m.width-waterCols-2)).Padding(1, 2, 0, 2).Render(title + "   " + sub)
-	return lipgloss.JoinHorizontal(lipgloss.Top, left, m.water.View())
+	return lipgloss.NewStyle().Padding(1, 2, 0, 2).Render(title + "   " + sub)
 }
 
 func (m Model) tabs() string {
@@ -321,7 +315,15 @@ func (m Model) footer() string {
 	}, helpStyle.Render("  ·  ")))
 }
 
+// View draws the interface over the water.
 func (m Model) View() string {
+	if m.width == 0 {
+		return ""
+	}
+	return m.water.under(m.screen())
+}
+
+func (m Model) screen() string {
 	if m.width == 0 {
 		return ""
 	}

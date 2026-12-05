@@ -1,18 +1,19 @@
 package ui
 
 import (
+	"fmt"
 	"math"
 	"strings"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/harmonica"
-	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 )
 
-// water is a field of braille dots flowing like water. Idle, it drifts slowly in
-// Electric blue; busy, it speeds up and brightens towards Neon. Springs ease every
-// change, so it never jumps.
+// water is a field of braille dots flowing like water behind the whole interface.
+// Idle, it drifts slowly in Electric blue; busy, it speeds up and brightens towards
+// Neon. Springs ease every change, so it never jumps.
 type water struct {
 	cols, rows int // size in terminal cells; each cell holds 2×4 dots
 
@@ -68,41 +69,122 @@ func (w *water) level(x, y float64) float64 {
 // braille bit for each dot of a 2×4 cell
 var brailleBit = [4][2]rune{{0x01, 0x08}, {0x02, 0x10}, {0x04, 0x20}, {0x40, 0x80}}
 
-func (w *water) View() string {
-	var b strings.Builder
-	for cy := 0; cy < w.rows; cy++ {
-		for cx := 0; cx < w.cols; cx++ {
-			var bits rune
-			sum := 0.0
-			for dy := 0; dy < 4; dy++ {
-				for dx := 0; dx < 2; dx++ {
-					v := w.level(float64(cx*2+dx), float64(cy*4+dy))
-					sum += v
-					// Busy water is fuller
-					if v > 0.35-0.2*w.heat {
-						bits |= brailleBit[dy][dx]
-					}
-				}
+// resize makes the water cover the given number of cells.
+func (w *water) resize(cols, rows int) {
+	w.cols, w.rows = cols, rows
+}
+
+// cell returns the dot pattern and colour of one cell, or ok=false if it's dry.
+func (w *water) cell(cx, cy int) (r rune, rgb [3]int, ok bool) {
+	var bits rune
+	sum := 0.0
+	for dy := 0; dy < 4; dy++ {
+		for dx := 0; dx < 2; dx++ {
+			v := w.level(float64(cx*2+dx), float64(cy*4+dy))
+			sum += v
+			// Busy water is fuller
+			if v > 0.35-0.2*w.heat {
+				bits |= brailleBit[dy][dx]
 			}
-			if bits == 0 {
-				b.WriteString(" ")
-				continue
-			}
-			b.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color(w.color(cx, sum/8))).Render(string(0x2800 + bits)))
-		}
-		if cy < w.rows-1 {
-			b.WriteString("\n")
 		}
 	}
-	return b.String()
+	if bits == 0 {
+		return 0, rgb, false
+	}
+	return 0x2800 + bits, w.color(cx, sum/8), true
 }
 
 // color shades a cell: deep blue in the troughs, Electric blue on the crests, and
-// when busy a gradient across the field towards Neon.
-func (w *water) color(cx int, level float64) string {
+// when busy a gradient across the field towards Neon. Behind the interface it stays
+// dim, so text on top remains easy to read.
+func (w *water) color(cx int, level float64) [3]int {
 	depth := (level + 1) / 2 // 0..1
-	idle := mix("#0B2A7A", "#2E6BFF", depth)
+	idle := mixRGB(rgbOf("#061640"), rgbOf("#1D4BC0"), depth)
 	across := float64(cx) / float64(max(1, w.cols-1))
-	busy := mix("#2E6BFF", "#3DFF9A", math.Min(1, across*0.6+depth*0.6))
-	return mix(idle, busy, w.heat)
+	busy := mixRGB(rgbOf("#1D4BC0"), rgbOf("#2BD47F"), math.Min(1, across*0.7+depth*0.5))
+	return mixRGB(idle, busy, w.heat)
+}
+
+func rgbOf(hex string) [3]int {
+	var c [3]int
+	fmt.Sscanf(hex, "#%02x%02x%02x", &c[0], &c[1], &c[2])
+	return c
+}
+
+func mixRGB(a, b [3]int, t float64) [3]int {
+	var c [3]int
+	for i := range c {
+		c[i] = a[i] + int(float64(b[i]-a[i])*t)
+	}
+	return c
+}
+
+// isBorder reports the box-drawing characters that open or close a pane on a row.
+func isBorder(r rune) bool {
+	switch r {
+	case '│', '╭', '╮', '╰', '╯':
+		return true
+	}
+	return false
+}
+
+// minGap is the shortest run of blank cells that shows water; shorter runs are
+// spaces inside text.
+const minGap = 4
+
+// under draws the water beneath a rendered screen: every blank cell outside the
+// panes and tabs shows water, while their insides stay solid black for reading.
+func (w *water) under(screen string) string {
+	lines := strings.Split(screen, "\n")
+	var out strings.Builder
+	for y, line := range lines {
+		plain := []rune(ansi.Strip(line))
+		inside := false
+		start := -1 // first cell of the current run of see-through cells
+		prev := 0   // cells of the line already written
+		flush := func(end int) {
+			// Short gaps are spaces between words: keep the text whole
+			if start < 0 || end-start < minGap {
+				start = -1
+				return
+			}
+			// Leave one blank cell between text and water
+			if start > 0 && !isBorder(plain[start-1]) {
+				start++
+			}
+			if end < len(plain) && !isBorder(plain[end]) {
+				end--
+			}
+			out.WriteString(ansi.Cut(line, prev, start))
+			for x := start; x < end; x++ {
+				if r, c, ok := w.cell(x, y); ok {
+					fmt.Fprintf(&out, "\x1b[38;2;%d;%d;%d;48;2;0;0;0m%c", c[0], c[1], c[2], r)
+				} else {
+					out.WriteString("\x1b[48;2;0;0;0m ")
+				}
+			}
+			out.WriteString("\x1b[0m")
+			prev, start = end, -1
+		}
+		for x, r := range plain {
+			if isBorder(r) {
+				flush(x)
+				inside = !inside
+				continue
+			}
+			if r == ' ' && !inside {
+				if start < 0 {
+					start = x
+				}
+				continue
+			}
+			flush(x)
+		}
+		flush(len(plain))
+		out.WriteString(ansi.Cut(line, prev, len(plain)))
+		if y < len(lines)-1 {
+			out.WriteString("\n")
+		}
+	}
+	return out.String()
 }
