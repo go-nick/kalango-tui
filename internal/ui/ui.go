@@ -100,12 +100,13 @@ func fetchRequiredBy(name string) tea.Cmd {
 }
 
 var keys = struct {
-	next, prev, all, refresh, quit key.Binding
+	next, prev, all, refresh, waves, quit key.Binding
 }{
 	next:    key.NewBinding(key.WithKeys("tab", "right", "l")),
 	prev:    key.NewBinding(key.WithKeys("shift+tab", "left", "h")),
 	all:     key.NewBinding(key.WithKeys("a")),
 	refresh: key.NewBinding(key.WithKeys("r")),
+	waves:   key.NewBinding(key.WithKeys("w")),
 	quit:    key.NewBinding(key.WithKeys("q", "ctrl+c")),
 }
 
@@ -241,6 +242,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return m, tea.Batch(load, m.spinner.Tick)
 				}
 				return m, nil
+			case key.Matches(msg, keys.waves):
+				m.water.toggle()
+				return m, nil
 			case key.Matches(msg, keys.all):
 				m.all = !m.all
 				m.buildLists()
@@ -352,7 +356,7 @@ func (m Model) detail(width, height int) string {
 func (m Model) footer() string {
 	k := func(keys, what string) string { return keyStyle.Render(keys) + " " + helpStyle.Render(what) }
 	return lipgloss.NewStyle().Padding(0, 2).Render(strings.Join([]string{
-		k("tab/←→", "category"), k("↑↓", "move"), k("/", "filter"), k("a", "apps / every package"), k("r", "refresh"), k("q", "quit"),
+		k("tab/←→", "category"), k("↑↓", "move"), k("/", "filter"), k("a", "apps / every package"), k("r", "refresh"), k("w", "waves: "+m.water.mode.String()), k("q", "quit"),
 	}, helpStyle.Render("  ·  ")))
 }
 
