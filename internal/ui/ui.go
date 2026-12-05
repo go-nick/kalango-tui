@@ -31,17 +31,41 @@ func (delegate) Spacing() int                        { return 0 }
 func (delegate) Update(tea.Msg, *list.Model) tea.Cmd { return nil }
 func (delegate) Render(w io.Writer, m list.Model, index int, li list.Item) {
 	p := li.(item).p
-	width := m.Width() - 2
+	width := m.Width() - 4
+	mark := statusMark(p)
 	ver := verStyle.Render(" " + p.Version)
+	switch {
+	case !p.Installed:
+		ver = verStyle.Render(" not installed")
+	case p.NewVersion != "":
+		ver = updateStyle.Render(" " + p.Version + " → " + p.NewVersion)
+	}
 	name := p.Name
 	if lipgloss.Width(name)+lipgloss.Width(ver) > width {
 		ver = ""
 	}
+	nameS, bar := nameStyle, "  "
 	if index == m.Index() {
-		fmt.Fprint(w, barStyle.Render("▌ ")+selNameStyle.Render(name)+ver)
-		return
+		nameS, bar = selNameStyle, barStyle.Render("▌ ")
 	}
-	fmt.Fprint(w, "  "+nameStyle.Render(name)+ver)
+	if !p.Installed {
+		nameS = verStyle
+	}
+	fmt.Fprint(w, bar+mark+" "+nameS.Render(name)+ver)
+}
+
+// statusMark is the symbol before a package: ↑ when an update is waiting; for
+// kalango's own packages also ✓ up to date and ○ not installed.
+func statusMark(p inventory.Package) string {
+	switch {
+	case !p.Installed:
+		return verStyle.Render("○")
+	case p.NewVersion != "":
+		return updateStyle.Render("↑")
+	case p.Category == inventory.Core:
+		return okStyle.Render("✓")
+	}
+	return " "
 }
 
 type loadedMsg struct {
@@ -368,7 +392,7 @@ func (m Model) requiredByCmd() tea.Cmd {
 	if !ok {
 		return nil
 	}
-	if _, done := m.requiredBy[p.Name]; done {
+	if _, done := m.requiredBy[p.Name]; done || !p.Installed {
 		return nil
 	}
 	return fetchRequiredBy(p.Name)
@@ -381,7 +405,7 @@ func (m Model) busy() bool {
 	if (m.inv == nil && m.err == nil) || m.refreshing {
 		return true
 	}
-	if p, ok := m.selected(); ok {
+	if p, ok := m.selected(); ok && p.Installed {
 		_, done := m.requiredBy[p.Name]
 		return !done
 	}
@@ -408,7 +432,10 @@ func (m Model) sidebar(height int) string {
 	for i, s := range sections {
 		count := ""
 		switch s.name {
-		case "kalango", "Your apps":
+		case "kalango":
+			installed, all := m.coreCounts()
+			count = fmt.Sprintf("%d/%d", installed, all)
+		case "Your apps":
 			count = fmt.Sprint(len(m.inv.In(s.cats[0], false)))
 		case "System":
 			count = "↑" + fmt.Sprint(m.inv.Updates(inventory.Base, inventory.Boot, inventory.System))
@@ -449,11 +476,11 @@ func (m Model) overview(width int) string {
 		acts         []action
 	}
 	cards := []card{
-		{"kalango", fmt.Sprintf("%d apps kalango ships · no kalango release on this machine yet", len(m.inv.In(inventory.Core, false))),
+		{"kalango", m.coreState(),
 			[]action{checkRelease, checkHealth}},
-		{"System", fmt.Sprintf("%d updates waiting · last changed %s", m.inv.Updates(sys...), ago(m.inv.LastChanged(sys...))),
+		{"System", fmt.Sprintf("%s waiting · last changed %s", plural(m.inv.Updates(sys...), "update"), ago(m.inv.LastChanged(sys...))),
 			[]action{preview, update}},
-		{"Your apps", fmt.Sprintf("%d installed by you · %d updates waiting", len(m.inv.In(inventory.Extras, false)), m.inv.Updates(inventory.Extras)),
+		{"Your apps", fmt.Sprintf("%d installed by you · %s waiting", len(m.inv.In(inventory.Extras, false)), plural(m.inv.Updates(inventory.Extras), "update")),
 			[]action{install, remove}},
 		{"History", "no updates through kalango yet",
 			[]action{goBack}},
@@ -515,21 +542,36 @@ func (m Model) detail(width int) string {
 	row := func(label, value string) string {
 		return labelStyle.Render(label) + valueStyle.Width(max(width-12, 10)).Render(value)
 	}
+	status := okStyle.Render("Up to date")
+	switch {
+	case !p.Installed:
+		status = updateStyle.Render("Not installed. kalango ships " + p.Version)
+	case p.NewVersion != "":
+		status = updateStyle.Render("Update available: " + p.NewVersion)
+	case p.Category != inventory.Core && strings.HasPrefix(p.Repo, "none"):
+		status = helpStyle.Render("No repository offers it")
+	}
 	lines := []string{
 		titleStyle.Render(p.Name),
 		subtitleStyle.Width(width).Render(p.Summary),
 		"",
-		row("Version", p.Version+" ("+p.Arch+")"),
+		labelStyle.Render("Status") + status,
+		row("Version", strings.TrimSuffix(p.Version+" ("+p.Arch+")", " ()")),
 		row("Repository", p.Repo),
-		row("Vendor", p.Vendor),
-		row("Installed", p.InstallTime.Format("2006-01-02 15:04")),
+	}
+	if p.Installed {
+		lines = append(lines, row("Vendor", p.Vendor), row("Installed", p.InstallTime.Format("2006-01-02 15:04")))
+	}
+	lines = append(lines,
 		"",
 		labelStyle.Render("Why here"),
 		reasonStyle.Width(width).Render(p.Reason),
 		"",
 		labelStyle.Render("Needed by"),
-	}
-	if names, done := m.requiredBy[p.Name]; !done {
+	)
+	if !p.Installed {
+		lines = append(lines, helpStyle.Render("not installed"))
+	} else if names, done := m.requiredBy[p.Name]; !done {
 		lines = append(lines, helpStyle.Render(m.spinner.View()+" asking rpm…"))
 	} else if len(names) == 0 {
 		lines = append(lines, helpStyle.Render("nothing installed depends on it"))
@@ -631,4 +673,36 @@ func (m Model) screen() string {
 	body := lipgloss.JoinHorizontal(lipgloss.Top, m.sidebar(height), " ", m.page())
 	return page.Render(lipgloss.JoinVertical(lipgloss.Left,
 		m.header(), lipgloss.NewStyle().Padding(0, 1).Render(body), m.footer()))
+}
+
+// coreCounts is how many of kalango's packages are installed, out of all it ships.
+func (m Model) coreCounts() (installed, all int) {
+	for _, p := range m.inv.In(inventory.Core, true) {
+		all++
+		if p.Installed {
+			installed++
+		}
+	}
+	return installed, all
+}
+
+// coreState sums up kalango's own packages in one line.
+func (m Model) coreState() string {
+	installed, all := m.coreCounts()
+	state := fmt.Sprintf("%d of %d apps kalango ships are installed", installed, all)
+	if n := m.inv.Updates(inventory.Core); n > 0 {
+		return state + updateStyle.Render(" · "+plural(n, "update")+" waiting")
+	}
+	if installed == all {
+		state += " · " + okStyle.Render("all up to date")
+	}
+	return state + " · no kalango release on this machine yet"
+}
+
+// plural writes "1 update", "2 updates".
+func plural(n int, word string) string {
+	if n == 1 {
+		return "1 " + word
+	}
+	return fmt.Sprintf("%d %ss", n, word)
 }
