@@ -269,6 +269,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case tea.MouseMsg:
+		// Click a section in the sidebar: rows start below the header and the border
+		if m.inv != nil && m.plan == nil && msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft && msg.X <= sidebarW+1 {
+			if row := msg.Y - 3; row >= 0 && row < len(sections) {
+				m.openSection(row)
+				return m, m.requiredByCmd()
+			}
+		}
+		return m, nil
+
 	case tea.KeyMsg:
 		if m.inv == nil {
 			if key.Matches(msg, keys.quit) {
@@ -291,6 +301,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			switch {
 			case key.Matches(msg, keys.quit):
 				return m, tea.Quit
+			case len(msg.String()) == 1 && msg.String() >= "1" && msg.String() <= fmt.Sprint(len(sections)):
+				m.openSection(int(msg.String()[0] - '1'))
+				return m, m.requiredByCmd()
 			case key.Matches(msg, keys.next):
 				m.section, m.sub = (m.section+1)%len(sections), 0
 				m.resize()
@@ -344,6 +357,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, tea.Batch(cmd, m.requiredByCmd())
 }
 
+// openSection switches the main pane to section i.
+func (m *Model) openSection(i int) {
+	m.section, m.sub = i, 0
+	m.resize()
+}
+
 func (m Model) requiredByCmd() tea.Cmd {
 	p, ok := m.selected()
 	if !ok {
@@ -394,12 +413,13 @@ func (m Model) sidebar(height int) string {
 		case "System":
 			count = "↑" + fmt.Sprint(m.inv.Updates(inventory.Base, inventory.Boot, inventory.System))
 		}
-		name := lipgloss.NewStyle().Width(sidebarW - 12).Render(s.name)
+		num := keyStyle.Render(fmt.Sprint(i+1)) + " "
+		name := lipgloss.NewStyle().Width(sidebarW - 14).Render(s.name)
 		if i == m.section {
-			rows = append(rows, barStyle.Render("▌ ")+selNameStyle.Render(name)+countStyle.Render(fmt.Sprintf("%6s", count)))
+			rows = append(rows, barStyle.Render("▌ ")+num+selNameStyle.Render(name)+countStyle.Render(fmt.Sprintf("%6s", count)))
 			continue
 		}
-		rows = append(rows, "  "+nameStyle.Render(name)+countStyle.Render(fmt.Sprintf("%6s", count)))
+		rows = append(rows, "  "+num+nameStyle.Render(name)+countStyle.Render(fmt.Sprintf("%6s", count)))
 	}
 	return paneStyle.Width(sidebarW - 2).Height(height).Render(strings.Join(rows, "\n"))
 }
@@ -560,7 +580,7 @@ func (m Model) footer() string {
 	if m.plan != nil {
 		parts = []string{k("esc", "go back"), k("q", "quit")}
 	} else {
-		parts = []string{k("tab", "next section"), k("letters", "run a button")}
+		parts = []string{k("1–"+fmt.Sprint(len(sections))+" or tab", "sections"), k("letters", "run a button")}
 		if len(sections[m.section].cats) > 1 {
 			parts = append(parts, k("←→", strings.Join(catNames(sections[m.section].cats), " / ")))
 		}
