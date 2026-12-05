@@ -66,6 +66,7 @@ type Model struct {
 	height     int
 	requiredBy map[string][]string
 	started    time.Time
+	water      water
 }
 
 // New returns the app, which starts by loading the inventory.
@@ -73,11 +74,11 @@ func New() Model {
 	s := spinner.New()
 	s.Spinner = spinner.MiniDot
 	s.Style = lipgloss.NewStyle().Foreground(neon)
-	return Model{spinner: s, requiredBy: map[string][]string{}, started: time.Now()}
+	return Model{spinner: s, requiredBy: map[string][]string{}, started: time.Now(), water: newWater(waterCols, waterRows)}
 }
 
 func (m Model) Init() tea.Cmd {
-	return tea.Batch(m.spinner.Tick, load)
+	return tea.Batch(m.spinner.Tick, load, waterTick())
 }
 
 func load() tea.Msg {
@@ -142,7 +143,7 @@ func (m Model) layout() (int, int, int) {
 		listW = 28
 	}
 	detailW := m.width - listW - 5 // outer padding and the gap between panes
-	h := m.height - 9              // header, tabs, footer
+	h := m.height - 10             // header, tabs, footer
 	if h < 5 {
 		h = 5
 	}
@@ -171,6 +172,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.requiredByCmd()
 		}
 		return m, nil
+
+	case waterTickMsg:
+		m.water.step(m.busy())
+		return m, waterTick()
 
 	case requiredByMsg:
 		m.requiredBy[msg.name] = msg.names
@@ -232,10 +237,29 @@ func (m Model) requiredByCmd() tea.Cmd {
 
 const wordmark = "k a l a n g o"
 
+// size of the water in the top-right corner, in cells
+const (
+	waterCols = 24
+	waterRows = 3
+)
+
+// busy is true while kalango is waiting on zypper or rpm.
+func (m Model) busy() bool {
+	if m.inv == nil && m.err == nil {
+		return true
+	}
+	if p, ok := m.selected(); ok {
+		_, done := m.requiredBy[p.Name]
+		return !done
+	}
+	return false
+}
+
 func (m Model) header() string {
 	title := gradient(wordmark)
 	sub := subtitleStyle.Render("what's on this machine")
-	return lipgloss.NewStyle().Padding(1, 2, 0, 2).Render(title + "   " + sub)
+	left := lipgloss.NewStyle().Width(max(0, m.width-waterCols-2)).Padding(1, 2, 0, 2).Render(title + "   " + sub)
+	return lipgloss.JoinHorizontal(lipgloss.Top, left, m.water.View())
 }
 
 func (m Model) tabs() string {
