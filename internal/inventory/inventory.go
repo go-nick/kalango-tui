@@ -1,0 +1,342 @@
+// Package inventory lists the packages installed on the machine and sorts them into
+// kalango's categories. Everything comes from zypper and rpm; nothing needs root.
+package inventory
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Category is where a package sits in kalango's model.
+type Category int
+
+const (
+	Core   Category = iota // built by kalango on OBS
+	Base                   // brought by openSUSE: patterns and their contents, dependencies
+	Extras                 // asked for by the user, in no pattern
+)
+
+var Categories = []Category{Core, Base, Extras}
+
+func (c Category) String() string {
+	switch c {
+	case Core:
+		return "Core"
+	case Base:
+		return "Base"
+	default:
+		return "Extras"
+	}
+}
+
+// Package is one installed rpm.
+type Package struct {
+	Name          string
+	Version       string
+	Arch          string
+	Vendor        string
+	Summary       string
+	Repo          string
+	InstallTime   time.Time
+	Category      Category
+	Reason        string // why it is in its category
+	UserInstalled bool   // requested explicitly, not pulled in as a dependency
+	App           bool   // worth listing by default
+}
+
+// Inventory is everything installed, sorted by name.
+type Inventory struct {
+	Packages []Package
+}
+
+// In returns the packages of one category; apps only unless all is set.
+func (inv *Inventory) In(c Category, all bool) []Package {
+	var out []Package
+	for _, p := range inv.Packages {
+		if p.Category == c && (all || p.App) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// ErrLocked means another zypper, YaST or Discover holds the package manager lock.
+var ErrLocked = errors.New("the package manager is busy: another zypper, YaST or Discover is running")
+
+// kalango's OBS project; packages built there are Core.
+const coreVendor = "home:go-nick"
+const coreRepo = "kalango"
+
+// Load reads the installed packages and categorises them.
+func Load(ctx context.Context) (*Inventory, error) {
+	pkgs, err := rpmPackages(ctx)
+	if err != nil {
+		return nil, err
+	}
+	repos, offers, err := zypperRepos(ctx)
+	if err != nil {
+		return nil, err
+	}
+	auto, err := autoInstalled()
+	if err != nil {
+		return nil, err
+	}
+	inPattern, err := patternMembers(ctx, pkgs)
+	if err != nil {
+		return nil, err
+	}
+	apps := desktopPackages(ctx)
+
+	for i := range pkgs {
+		p := &pkgs[i]
+		p.Repo = repos[p.Name+" "+p.Version]
+		if p.Repo == "" {
+			if offer, ok := offers[p.Name]; ok {
+				p.Repo = fmt.Sprintf("none for this version; %s has %s", offer.repo, offer.version)
+			} else {
+				p.Repo = "none: installed from a file, or dropped by openSUSE"
+			}
+		}
+		p.UserInstalled = !auto[p.Name]
+		switch {
+		case strings.Contains(p.Vendor, coreVendor) || p.Repo == coreRepo:
+			p.Category, p.App = Core, true
+			p.Reason = "Built by kalango on OBS"
+		case strings.HasPrefix(p.Name, "patterns-"):
+			p.Category = Base
+			p.Reason = "An openSUSE pattern: a set of packages chosen at install time"
+		case inPattern[p.Name]:
+			p.Category = Base
+			p.Reason = "Part of an installed openSUSE pattern"
+		case installerPick(p.Name):
+			p.Category = Base
+			p.Reason = "Chosen by the openSUSE installer for this machine: kernel, boot, storage, network or hardware drivers. zypper records it as asked for, like your own picks"
+		case p.UserInstalled:
+			p.Category, p.App = Extras, true
+			p.Reason = "You asked for it, and no installed openSUSE pattern includes it"
+		default:
+			p.Category = Base
+			p.Reason = "Pulled in as a dependency"
+		}
+		if apps[p.Name] {
+			p.App = true
+		}
+	}
+	sort.Slice(pkgs, func(i, j int) bool { return pkgs[i].Name < pkgs[j].Name })
+	return &Inventory{Packages: pkgs}, nil
+}
+
+func run(ctx context.Context, name string, args ...string) ([]byte, []byte, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	return stdout.Bytes(), stderr.Bytes(), err
+}
+
+func rpmPackages(ctx context.Context) ([]Package, error) {
+	out, stderr, err := run(ctx, "rpm", "-qa", "--qf",
+		"%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}\t%{VENDOR}\t%{INSTALLTIME}\t%{SUMMARY}\n")
+	if err != nil {
+		return nil, fmt.Errorf("rpm -qa: %v: %s", err, stderr)
+	}
+	var pkgs []Package
+	sc := bufio.NewScanner(bytes.NewReader(out))
+	for sc.Scan() {
+		f := strings.SplitN(sc.Text(), "\t", 6)
+		if len(f) < 6 || f[0] == "gpg-pubkey" {
+			continue
+		}
+		secs, _ := strconv.ParseInt(f[4], 10, 64)
+		pkgs = append(pkgs, Package{
+			Name: f[0], Version: f[1], Arch: f[2], Vendor: f[3],
+			InstallTime: time.Unix(secs, 0), Summary: f[5],
+		})
+	}
+	return pkgs, sc.Err()
+}
+
+// zypperRepos reads every package zypper knows, in one call. It returns the repository
+// that provides each installed "name version", and, per name, a repository offering
+// another version (for installed versions no repository has anymore).
+func zypperRepos(ctx context.Context) (map[string]string, map[string]offer, error) {
+	out, stderr, err := run(ctx, "zypper", "--no-refresh", "--xmlout", "--non-interactive",
+		"search", "--details", "--type", "package")
+	if bytes.Contains(out, []byte("System management is locked")) || bytes.Contains(stderr, []byte("System management is locked")) {
+		return nil, nil, ErrLocked
+	}
+	if err != nil && len(out) == 0 {
+		return nil, nil, fmt.Errorf("zypper search: %v: %s", err, stderr)
+	}
+	var doc struct {
+		Solvables []struct {
+			Name       string `xml:"name,attr"`
+			Edition    string `xml:"edition,attr"`
+			Repository string `xml:"repository,attr"`
+			Status     string `xml:"status,attr"`
+		} `xml:"search-result>solvable-list>solvable"`
+	}
+	if err := xml.Unmarshal(out, &doc); err != nil {
+		return nil, nil, fmt.Errorf("reading zypper's output: %v", err)
+	}
+	repos := map[string]string{}
+	offers := map[string]offer{}
+	for _, s := range doc.Solvables {
+		if s.Repository == "(System Packages)" {
+			continue
+		}
+		switch s.Status {
+		case "installed":
+			key := s.Name + " " + s.Edition
+			if _, seen := repos[key]; !seen {
+				repos[key] = s.Repository
+			}
+		case "other-version":
+			if _, seen := offers[s.Name]; !seen {
+				offers[s.Name] = offer{s.Repository, s.Edition}
+			}
+		}
+	}
+	return repos, offers, nil
+}
+
+// autoInstalled is zypper's record of packages pulled in as dependencies.
+func autoInstalled() (map[string]bool, error) {
+	data, err := os.ReadFile("/var/lib/zypp/AutoInstalled")
+	if err != nil {
+		return nil, fmt.Errorf("reading zypper's dependency record: %v", err)
+	}
+	auto := map[string]bool{}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" && !strings.HasPrefix(line, "#") {
+			auto[line] = true
+		}
+	}
+	return auto, nil
+}
+
+// patternMembers lists the packages that installed openSUSE patterns require or recommend.
+func patternMembers(ctx context.Context, pkgs []Package) (map[string]bool, error) {
+	installed := map[string]bool{}
+	var patterns []string
+	for _, p := range pkgs {
+		installed[p.Name] = true
+		if strings.HasPrefix(p.Name, "patterns-") {
+			patterns = append(patterns, p.Name)
+		}
+	}
+	members := map[string]bool{}
+	if len(patterns) == 0 {
+		return members, nil
+	}
+	args := append([]string{"-q", "--requires", "--recommends"}, patterns...)
+	out, _, err := run(ctx, "rpm", args...)
+	if err != nil && len(out) == 0 {
+		return nil, fmt.Errorf("reading openSUSE patterns: %v", err)
+	}
+	var unresolved []string
+	for _, line := range strings.Split(string(out), "\n") {
+		capName := firstField(line)
+		if capName == "" || strings.HasPrefix(capName, "rpmlib(") || strings.HasPrefix(capName, "pattern(") || strings.HasPrefix(capName, "/") {
+			continue
+		}
+		if installed[capName] {
+			members[capName] = true
+		} else {
+			unresolved = append(unresolved, capName)
+		}
+	}
+	// Capabilities that aren't package names: ask rpm who provides them
+	if len(unresolved) > 0 {
+		args := append([]string{"-q", "--qf", "%{NAME}\n", "--whatprovides"}, unresolved...)
+		out, _, _ := run(ctx, "rpm", args...)
+		for _, name := range strings.Split(string(out), "\n") {
+			if installed[name] {
+				members[name] = true
+			}
+		}
+	}
+	return members, nil
+}
+
+// desktopPackages are packages that ship a launcher entry: the ones users think of as apps.
+func desktopPackages(ctx context.Context) map[string]bool {
+	files, _ := filepath.Glob("/usr/share/applications/*.desktop")
+	apps := map[string]bool{}
+	if len(files) == 0 {
+		return apps
+	}
+	args := append([]string{"-qf", "--qf", "%{NAME}\n"}, files...)
+	out, _, _ := run(ctx, "rpm", args...)
+	for _, name := range strings.Split(string(out), "\n") {
+		if name != "" && !strings.Contains(name, " ") {
+			apps[name] = true
+		}
+	}
+	return apps
+}
+
+// RequiredBy lists the installed packages that need this one, directly.
+func RequiredBy(ctx context.Context, name string) []string {
+	provides, _, _ := run(ctx, "rpm", "-q", "--provides", name)
+	caps := []string{name}
+	for _, line := range strings.Split(string(provides), "\n") {
+		if c := firstField(line); c != "" && c != name {
+			caps = append(caps, c)
+		}
+		if len(caps) > 60 {
+			break
+		}
+	}
+	args := append([]string{"-q", "--qf", "%{NAME}\n", "--whatrequires"}, caps...)
+	out, _, _ := run(ctx, "rpm", args...)
+	seen := map[string]bool{}
+	var names []string
+	for _, n := range strings.Split(string(out), "\n") {
+		if n == "" || n == name || strings.Contains(n, " ") || seen[n] {
+			continue
+		}
+		seen[n] = true
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func firstField(s string) string {
+	if f := strings.Fields(s); len(f) > 0 {
+		return f[0]
+	}
+	return ""
+}
+
+// installerPick reports packages the openSUSE installer adds for the machine itself.
+// zypper marks them as asked for, so without this they'd look like the user's own picks.
+func installerPick(name string) bool {
+	for _, prefix := range []string{"kernel-", "nvidia-", "grub2", "shim", "systemd-boot", "sdbootutil", "dracut", "openSUSE-release"} {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	switch name {
+	case "NetworkManager", "snapper", "btrfsprogs", "device-mapper", "cryptsetup", "e2fsprogs",
+		"dosfstools", "nvme-cli", "chrony", "firewalld", "irqbalance", "kexec-tools", "numactl", "glibc":
+		return true
+	}
+	return false
+}
+
+type offer struct{ repo, version string }
