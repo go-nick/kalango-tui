@@ -55,6 +55,7 @@ type Package struct {
 	Group         string // openSUSE's rpm group, e.g. System/Kernel
 	Summary       string
 	Repo          string
+	NewVersion    string // a newer version a repository offers, if any
 	InstallTime   time.Time
 	Category      Category
 	Reason        string // why it is in its category
@@ -111,6 +112,7 @@ func Load(ctx context.Context) (*Inventory, error) {
 		p.Repo = repos[p.Name+" "+p.Version]
 		if p.Repo == "" {
 			if offer, ok := offers[p.Name]; ok {
+				p.NewVersion = offer.version
 				p.Repo = fmt.Sprintf("none for this version; %s has %s", offer.repo, offer.version)
 			} else {
 				p.Repo = "none: installed from a file, or dropped by openSUSE"
@@ -380,4 +382,31 @@ func owners(ctx context.Context, dirs []string) map[string]string {
 		}
 	}
 	return found
+}
+
+// Updates counts the packages in the given categories a repository has a different
+// version of, which is what an update would change.
+func (inv *Inventory) Updates(cats ...Category) int {
+	n := 0
+	for _, p := range inv.Packages {
+		for _, c := range cats {
+			if p.Category == c && p.NewVersion != "" {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+// LastChanged is when a package in the given categories was last installed or updated.
+func (inv *Inventory) LastChanged(cats ...Category) time.Time {
+	var last time.Time
+	for _, p := range inv.Packages {
+		for _, c := range cats {
+			if p.Category == c && p.InstallTime.After(last) {
+				last = p.InstallTime
+			}
+		}
+	}
+	return last
 }
