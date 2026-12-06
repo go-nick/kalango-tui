@@ -356,3 +356,70 @@ func TestChatShowsTheAIThinking(t *testing.T) {
 		t.Fatal("still thinking after the AI answered")
 	}
 }
+
+func reportWithRemoval(t *testing.T, mode aiMode) Model {
+	m := fakeModel(t, mode)
+	var mm tea.Model = m
+	mm, _ = mm.Update(dryRunMsg{preview: &update.Preview{Remove: []update.Change{{Name: "gh", New: "2.102.0-1.1"}}}})
+	return mm.(Model)
+}
+
+func TestKeepAPackageFromTheReport(t *testing.T) {
+	m := reportWithRemoval(t, aiOff)
+	var mm tea.Model = m
+	mm, _ = mm.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("k")})
+	m = mm.(Model)
+	if m.picker == nil || len(m.picker.items) != 1 || m.picker.items[0].name != "gh" || m.picker.items[0].locked {
+		t.Fatalf("picker %+v", m.picker)
+	}
+	mm, cmd := mm.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = mm.(Model)
+	if m.pending == nil || m.pending.lock != "gh" || m.pending.unlock || cmd == nil {
+		t.Fatalf("pending %+v", m.pending)
+	}
+	// sudo needs the password: the person's screen says what it's for
+	mm, _ = mm.Update(sudoCheckedMsg{needsPassword: true})
+	if v := plain(mm.(Model).screen()); !strings.Contains(v, "Keep gh") {
+		t.Fatalf("password screen doesn't say what it's for:\n%s", v)
+	}
+	// Done: the report says so, and the package shows as locked
+	mm, _ = mm.Update(lockDoneMsg{name: "gh"})
+	mm, _ = mm.Update(locksMsg{locked: map[string]bool{"gh": true}})
+	m = mm.(Model)
+	if !strings.Contains(m.lockNote, "kept gh") {
+		t.Fatalf("note %q", m.lockNote)
+	}
+	for _, p := range m.inv.Packages {
+		if p.Name == "gh" && !p.Locked {
+			t.Fatal("gh isn't marked locked")
+		}
+	}
+	// Now it's offered for release
+	mm, _ = mm.Update(tea.KeyMsg{Type: tea.KeyEsc}) // close the password-free picker state, if any
+	m = mm.(Model)
+	m.picker = m.newPicker()
+	if len(m.picker.items) != 1 || !m.picker.items[0].locked {
+		t.Fatalf("locked package not offered for release: %+v", m.picker.items)
+	}
+}
+
+func TestAILocksThroughThePersonsPassword(t *testing.T) {
+	m := reportWithRemoval(t, aiWatch)
+	if _, r := ask(t, m, "lock", map[string]string{"package": "gh"}); !strings.Contains(r.Error, "not drive") {
+		t.Fatalf("watch mode locked: %+v", r)
+	}
+	m.ai = aiDrive
+	if _, r := ask(t, m, "unlock", map[string]string{"package": "gh"}); !strings.Contains(r.Error, "isn't locked") {
+		t.Fatalf("unlocking an unlocked package: %+v", r)
+	}
+	m, r := ask(t, m, "lock", map[string]string{"package": "gh"})
+	if r.Error != "" || m.pending == nil || m.pending.lock != "gh" {
+		t.Fatalf("lock: %+v, pending %+v", r, m.pending)
+	}
+	var mm tea.Model = m
+	mm, _ = mm.Update(sudoCheckedMsg{needsPassword: true})
+	_, r = ask(t, mm.(Model), "state", nil)
+	if !strings.Contains(string(r.Result), `"screen":"password"`) {
+		t.Fatalf("state %s", r.Result)
+	}
+}

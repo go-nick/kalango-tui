@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -126,6 +127,8 @@ type State struct {
 	RecentActivities []activity    `json:"recentActivities"`
 	Buttons          []buttonBrief `json:"buttons"`
 	Chat             chatBrief     `json:"chat"`
+	Note             string        `json:"note,omitempty"` // the outcome of the last lock change
+	Locked           []string      `json:"locked"`         // packages zypper keeps as they are
 }
 
 type pkgBrief struct {
@@ -179,6 +182,12 @@ func (m Model) state() State {
 		}
 		s.Selected = &pkgBrief{p.Name, p.Version, p.Category.String(), status}
 	}
+	s.Note = plain(m.lockNote)
+	s.Locked = []string{}
+	for name := range m.locks {
+		s.Locked = append(s.Locked, name)
+	}
+	sort.Strings(s.Locked)
 	s.Chat = chatBrief{Visible: m.chat.visible, Closed: m.chat.closed, Messages: len(m.chat.messages), PersonTyping: m.chat.focused && m.chat.input.Value() != ""}
 	switch {
 	case m.consent:
@@ -190,6 +199,8 @@ func (m Model) state() State {
 	case m.password != nil:
 		s.Screen = "password"
 		s.WaitingFor = "the person at the computer to type the root password in kalango. Agents can't do this"
+	case m.picker != nil:
+		s.Screen = "locks"
 	case m.report != nil:
 		s.Screen = "report"
 		s.Report = plain(m.reportText)
@@ -393,8 +404,27 @@ func (m Model) handleControl(req control.Request) (Model, tea.Cmd, control.Respo
 		m.plan = act
 		m.aiStarted = true
 		m.record("AI", "started "+act.label)
+		cmd := m.run(*act)
 		mm, _, r := ok(map[string]string{"started": act.label, "next": "If sudo needs it, kalango now asks the person at the computer for the root password. Poll state until screen is \"report\"."})
-		return mm, m.run(*act), r
+		return mm, cmd, r
+
+	case "lock", "unlock":
+		if params.Package == "" {
+			return fail("%s needs a package name", req.Method)
+		}
+		if m.running != nil || m.password != nil || m.pending != nil {
+			return fail("kalango is busy with another action; check state")
+		}
+		unlock := req.Method == "unlock"
+		if unlock && !m.locks[params.Package] {
+			return fail("%s isn't locked", params.Package)
+		}
+		m.picker = nil
+		m.aiStarted = true
+		m.record("AI", "asked to "+map[bool]string{true: "release ", false: "keep "}[unlock]+params.Package)
+		cmd := m.startPrivileged(lockPrivileged(params.Package, unlock))
+		mm, _, r := ok(map[string]string{"started": req.Method + " " + params.Package, "next": "If sudo needs it, kalango asks the person for the root password. Then check state: its note says how it went."})
+		return mm, cmd, r
 
 	case "refresh":
 		if m.refreshing {

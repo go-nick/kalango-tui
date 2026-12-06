@@ -106,9 +106,13 @@ type Model struct {
 	aiStarted     bool            // the open action was started by the AI
 	lastPreview   *update.Preview // the latest dry run, for agents
 	lastPreviewAt time.Time
-	reportText    string // the open report, as drawn
-	chat          chat   // talking with the AI agent
-	consent       bool   // an agent opened kalango and the person hasn't answered yet
+	reportText    string          // the open report, as drawn
+	chat          chat            // talking with the AI agent
+	pending       *privileged     // a root action waiting for sudo
+	picker        *lockPicker     // keeping or releasing packages, from the report
+	locks         map[string]bool // packages zypper keeps as they are
+	lockNote      string          // the outcome of the last lock change
+	consent       bool            // an agent opened kalango and the person hasn't answered yet
 	all           bool
 	width         int
 	height        int
@@ -138,7 +142,7 @@ func (m Model) WithAIRequest() Model {
 }
 
 func (m Model) Init() tea.Cmd {
-	return tea.Batch(m.spinner.Tick, load, waterTick())
+	return tea.Batch(m.spinner.Tick, load, waterTick(), loadLocks)
 }
 
 func load() tea.Msg {
@@ -308,15 +312,41 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.err == nil {
 			m.loadedAt = time.Now()
 			m.requiredBy = map[string][]string{}
-			m.buildLists()
+			m.applyLocks()
 			m.reselect(previous.Name)
-			return m, m.requiredByCmd()
+			return m, tea.Batch(m.requiredByCmd(), loadLocks)
 		}
 		return m, nil
 
+	case locksMsg:
+		if msg.err == nil {
+			m.locks = msg.locked
+			m.applyLocks()
+		}
+		return m, nil
+
+	case lockDoneMsg:
+		who := "you"
+		if m.aiStarted {
+			who = "AI"
+		}
+		m.aiStarted = false
+		switch {
+		case msg.err != nil:
+			m.lockNote = "couldn't change the lock: " + msg.err.Error()
+		case msg.unlock:
+			m.lockNote = "released " + msg.name + ": updates may touch it again"
+			m.record(who, "released "+msg.name)
+		default:
+			m.lockNote = "🔒 kept " + msg.name + ": zypper won't update or remove it. Press l to run the dry run again without that"
+			m.record(who, "locked "+msg.name)
+		}
+		return m, loadLocks
+
 	case sudoCheckedMsg:
 		if !msg.needsPassword {
-			return m, m.startDryRun("")
+			cmd := m.runPending("")
+			return m, cmd
 		}
 		in := textinput.New()
 		in.EchoMode = textinput.EchoPassword
@@ -342,7 +372,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
-		return m, m.startDryRun(msg.password)
+		cmd := m.runPending(msg.password)
+		return m, cmd
 
 	case dryRunEventMsg:
 		if m.running == nil {
@@ -476,7 +507,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.password != nil {
 			switch msg.String() {
 			case "esc":
-				m.password, m.passErr = nil, ""
+				m.password, m.passErr, m.pending = nil, "", nil
 				return m, nil
 			case "enter":
 				if m.password.Value() == "" {
@@ -497,11 +528,23 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
-		// A report is open: scroll it, or close it
+		// Keeping or releasing packages, from the report
+		if m.picker != nil {
+			return m.pickerKey(msg)
+		}
+		// A report is open: scroll it, keep or release packages, run it again, close it
 		if m.report != nil {
 			switch {
+			case msg.String() == "k":
+				m.picker = m.newPicker()
+				return m, nil
+			case msg.String() == "l":
+				m.report, m.reportErr, m.lockNote = nil, "", ""
+				m.record("you", "ran DUP --dry-run again")
+				cmd := m.run(preview)
+				return m, cmd
 			case msg.String() == "esc":
-				m.report, m.reportErr = nil, ""
+				m.report, m.reportErr, m.lockNote = nil, "", ""
 			case key.Matches(msg, keys.quit):
 				return m, tea.Quit
 			default:
@@ -516,7 +559,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case msg.String() == "enter" && m.plan.live:
 				m.aiStarted = false
 				m.record("you", "started "+m.plan.label)
-				return m, m.run(*m.plan)
+				cmd := m.run(*m.plan)
+				return m, cmd
 			case key.Matches(msg, keys.back):
 				m.plan = nil
 			case key.Matches(msg, keys.quit):
@@ -799,6 +843,8 @@ func (m Model) detail(width int) string {
 	}
 	status := okStyle.Render("Up to date")
 	switch {
+	case p.Locked:
+		status = updateStyle.Render("🔒 Locked: zypper keeps it as it is")
 	case !p.Installed:
 		status = updateStyle.Render("Not installed. kalango ships " + p.Version)
 	case p.NewVersion != "":
@@ -848,8 +894,13 @@ func (m Model) page() string {
 		content = m.runningView(width)
 	case m.password != nil:
 		content = m.passwordView(width)
+	case m.picker != nil:
+		content = m.pickerView(width)
 	case m.report != nil:
 		content = m.report.View()
+		if m.lockNote != "" {
+			content = updateStyle.Width(width).Render(m.lockNote) + "\n\n" + content
+		}
 	case m.plan != nil:
 		content = m.planView(*m.plan, width)
 	case s.name == "Overview":
@@ -891,7 +942,7 @@ func (m Model) footer() string {
 	} else if m.password != nil {
 		parts = []string{k("enter", "check the password"), k("esc", "cancel")}
 	} else if m.report != nil {
-		parts = []string{k("↑↓ pgup pgdn", "scroll"), k("esc", "close"), k("q", "quit")}
+		parts = []string{k("↑↓ pgup pgdn", "scroll"), k("k", "keep or release packages"), k("l", "run it again"), k("esc", "close"), k("q", "quit")}
 	} else if m.plan != nil && m.plan.live {
 		parts = []string{k("enter", "run it"), k("esc", "go back"), k("q", "quit")}
 	} else if m.plan != nil {
@@ -1023,15 +1074,24 @@ type running struct {
 
 // run starts a live action. kalango first checks whether sudo needs the password,
 // so it asks only when it has to, in its own screen.
-func (m Model) run(a action) tea.Cmd {
+func (m *Model) run(a action) tea.Cmd {
 	if a.key != preview.key {
 		return nil
 	}
-	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		return sudoCheckedMsg{update.NeedsPassword(ctx)}
+	return m.startPrivileged(dryRunPrivileged)
+}
+
+// applyLocks marks locked packages, so lists and details show it.
+func (m *Model) applyLocks() {
+	if m.inv == nil {
+		return
 	}
+	for i := range m.inv.Packages {
+		m.inv.Packages[i].Locked = m.locks[m.inv.Packages[i].Name]
+	}
+	previous, _ := m.selected()
+	m.buildLists()
+	m.reselect(previous.Name)
 }
 
 func checkPassword(password string) tea.Cmd {
@@ -1063,11 +1123,15 @@ func nextEvent(events <-chan update.Event) tea.Cmd {
 
 // passwordView asks for the root password inside kalango.
 func (m Model) passwordView(width int) string {
+	p := dryRunPrivileged
+	if m.pending != nil {
+		p = *m.pending
+	}
 	lines := []string{
-		titleStyle.Render("DUP --dry-run"),
-		subtitleStyle.Width(width).Render("What would change: asks zypper what an update would do. Installs nothing."),
+		titleStyle.Render(p.label),
+		subtitleStyle.Width(width).Render(p.explain),
 		"",
-		valueStyle.Width(width).Render("zypper only answers as root, even for a dry run. openSUSE asks for the root password, not yours."),
+		valueStyle.Width(width).Render("zypper needs root for this. openSUSE asks for the root password, not yours."),
 		helpStyle.Width(width).Render("kalango hands it to sudo once, and doesn't keep or write it anywhere."),
 		"",
 		labelStyle.Width(width).Render("Root password"),
