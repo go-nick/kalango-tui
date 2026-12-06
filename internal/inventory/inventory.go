@@ -232,7 +232,7 @@ func zypperRepos(ctx context.Context) (map[string]string, map[string]offer, map[
 		if s.Repository == "(System Packages)" {
 			continue
 		}
-		if s.Repository == coreRepoName && !strings.HasSuffix(s.Name, "-debuginfo") && !strings.HasSuffix(s.Name, "-debugsource") {
+		if s.Repository == coreRepoName && !helperPackage(s.Name) {
 			kalango[s.Name] = offer{s.Repository, s.Edition}
 		}
 		switch s.Status {
@@ -431,4 +431,16 @@ func (inv *Inventory) LastChanged(cats ...Category) time.Time {
 		}
 	}
 	return last
+}
+
+// helperPackage reports the extra packages OBS builds next to an app: translations,
+// installed only for the languages in use, and debugging symbols. They aren't apps
+// kalango ships, so a missing one isn't listed as "not installed".
+func helperPackage(name string) bool {
+	for _, suffix := range []string{"-lang", "-debuginfo", "-debugsource"} {
+		if strings.HasSuffix(name, suffix) {
+			return true
+		}
+	}
+	return false
 }
