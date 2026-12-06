@@ -16,20 +16,25 @@ import (
 
 // Change is one package an update would touch.
 type Change struct {
-	Name string
-	Old  string // installed version, if any
-	New  string // version after the update
-	Repo string
+	Name string `json:"name"`
+	Old  string `json:"old,omitempty"` // installed version, if any
+	New  string `json:"new"`           // version after the update
+	Repo string `json:"repo,omitempty"`
 }
 
 // Preview is zypper's answer to "what would zypper dup do?".
 type Preview struct {
-	Upgrade, Install, Remove, Downgrade, Reinstall, ChangeArch []Change
-	DownloadSize                                               int64
-	NeedReboot                                                 bool
+	Upgrade      []Change `json:"upgrade"`
+	Install      []Change `json:"install"`
+	Remove       []Change `json:"remove"`
+	Downgrade    []Change `json:"downgrade"`
+	Reinstall    []Change `json:"reinstall"`
+	ChangeArch   []Change `json:"changeArch"`
+	DownloadSize int64    `json:"downloadSize"`
+	NeedReboot   bool     `json:"needReboot"`
 	// Problems are zypper's own words when it can't work out an update, for
 	// example when a new KWin conflicts with a package built for the old one
-	Problems []string
+	Problems []string `json:"problems"`
 }
 
 // Changes is how many packages the update would touch.

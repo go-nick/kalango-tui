@@ -17,6 +17,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/go-nick/kalango-tui/internal/control"
 	"github.com/go-nick/kalango-tui/internal/inventory"
 	"github.com/go-nick/kalango-tui/internal/update"
 )
@@ -83,35 +84,57 @@ type requiredByMsg struct {
 
 // Model is the whole app.
 type Model struct {
-	inv        *inventory.Inventory
-	err        error
-	spinner    spinner.Model
-	lists      []list.Model     // one per category, indexed by inventory.Category
-	section    int              // which section of the sidebar is open
-	sub        int              // which category within System
-	plan       *action          // a button's "what will happen" page, when open
-	report     *viewport.Model  // a finished action's report, scrollable, when open
-	reportErr  string           // why an action couldn't finish
-	password   *textinput.Model // asking for the root password, when open
-	passErr    string           // why the last password didn't work
-	running    *running         // a live action in progress
-	all        bool
-	width      int
-	height     int
-	requiredBy map[string][]string
-	started    time.Time
-	water      water
-	refreshing bool      // reloading on request, with the old list still shown
-	loadedAt   time.Time // when the inventory was last read
-	status     string    // a problem with the last refresh
+	inv       *inventory.Inventory
+	err       error
+	spinner   spinner.Model
+	lists     []list.Model     // one per category, indexed by inventory.Category
+	section   int              // which section of the sidebar is open
+	sub       int              // which category within System
+	plan      *action          // a button's "what will happen" page, when open
+	report    *viewport.Model  // a finished action's report, scrollable, when open
+	reportErr string           // why an action couldn't finish
+	password  *textinput.Model // asking for the root password, when open
+	passErr   string           // why the last password didn't work
+	running   *running         // a live action in progress
+
+	// AI agents, through the control socket
+	ai            aiMode     // what agents may do; the person sets it with m
+	control       string     // the socket's state, for the header
+	activities    []activity // what happened lately, by the person or the AI
+	banner        string     // the AI's latest action, shown for a few seconds
+	bannerUntil   time.Time
+	aiStarted     bool            // the open action was started by the AI
+	lastPreview   *update.Preview // the latest dry run, for agents
+	lastPreviewAt time.Time
+	reportText    string // the open report, as drawn
+	chat          chat   // talking with the AI agent
+	consent       bool   // an agent opened kalango and the person hasn't answered yet
+	all           bool
+	width         int
+	height        int
+	requiredBy    map[string][]string
+	started       time.Time
+	water         water
+	refreshing    bool      // reloading on request, with the old list still shown
+	loadedAt      time.Time // when the inventory was last read
+	status        string    // a problem with the last refresh
 }
 
 // New returns the app, which starts by loading the inventory.
-func New() Model {
+// New returns the app, which starts by loading the inventory. control says whether
+// the control socket is up, for the header: empty when it is, else why not.
+func New(control string) Model {
 	s := spinner.New()
 	s.Spinner = spinner.MiniDot
 	s.Style = lipgloss.NewStyle().Foreground(neon)
-	return Model{spinner: s, requiredBy: map[string][]string{}, started: time.Now(), water: newWater(0, 0)}
+	return Model{spinner: s, requiredBy: map[string][]string{}, started: time.Now(), water: newWater(0, 0), control: control, chat: chat{input: newChatInput()}}
+}
+
+// WithAIRequest starts kalango by asking the person whether the AI that opened it
+// may drive, watch, or nothing. Agents open kalango this way (kalango --ask-ai).
+func (m Model) WithAIRequest() Model {
+	m.consent = true
+	return m
 }
 
 func (m Model) Init() tea.Cmd {
@@ -228,7 +251,10 @@ const sidebarW = 23
 // body returns the inner width and height of the main pane.
 func (m Model) body() (int, int) {
 	w := m.width - sidebarW - 3 - 4 // gap, outer padding, border and padding
-	h := m.height - 5               // header, footer, border
+	h := m.height - 6               // header, AI strip, footer, border
+	if m.chat.visible {
+		h -= chatHeight
+	}
 	return max(w, 20), max(h, 5)
 }
 
@@ -329,19 +355,42 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case dryRunMsg:
 		m.plan = nil
+		who := "you"
+		if m.aiStarted {
+			who = "AI"
+		}
+		m.aiStarted = false
 		width, height := m.body()
 		vp := viewport.New(width, height)
 		if msg.err != nil {
 			m.reportErr = msg.err.Error()
-			vp.SetContent(errorStyle.Render("DUP --dry-run didn't finish") + "\n\n" + valueStyle.Width(width).Render(m.reportErr) + "\n\n" + helpStyle.Render("esc to go back"))
+			m.reportText = errorStyle.Render("DUP --dry-run didn't finish") + "\n\n" + valueStyle.Width(width).Render(m.reportErr) + "\n\n" + helpStyle.Render("esc to go back")
+			m.record(who, "DUP --dry-run didn't finish: "+m.reportErr)
 		} else {
-			vp.SetContent(dryRunReport(msg.preview, m.inv, width))
+			m.reportText = dryRunReport(msg.preview, m.inv, width)
+			m.lastPreview, m.lastPreviewAt = msg.preview, time.Now()
+			m.record(who, fmt.Sprintf("finished DUP --dry-run: %s", plural(msg.preview.Changes(), "change")))
 		}
+		vp.SetContent(m.reportText)
 		m.report = &vp
 		return m, nil
 
+	case ControlMsg:
+		// Listening waits for the person; it's answered later, from submit
+		if msg.Req.Method == "listen" {
+			if err := m.chatAllowed(); err != "" {
+				msg.Reply <- control.Response{ID: msg.Req.ID, Error: err}
+				return m, nil
+			}
+			m.listen(msg)
+			return m, nil
+		}
+		mm, cmd, resp := m.handleControl(msg.Req)
+		msg.Reply <- resp
+		return mm, cmd
+
 	case waterTickMsg:
-		m.water.step(m.busy())
+		m.water.step(m.busy(), m.ai == aiDrive)
 		return m, waterTick()
 
 	case requiredByMsg:
@@ -361,17 +410,42 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.inv != nil && m.plan == nil && msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft && msg.X <= sidebarW+1 {
 			if row := msg.Y - 3; row >= 0 && row < len(sections) {
 				m.openSection(row)
+				m.record("you", "opened "+sections[m.section].name)
 				return m, m.requiredByCmd()
 			}
 		}
 		return m, nil
 
 	case tea.KeyMsg:
+		// An agent opened kalango: the person decides first
+		if m.consent {
+			switch msg.String() {
+			case "d":
+				m.ai, m.consent = aiDrive, false
+				m.record("you", "let the AI drive")
+			case "w":
+				m.ai, m.consent = aiWatch, false
+				m.record("you", "let the AI watch")
+			case "n", "esc":
+				m.ai, m.consent = aiOff, false
+				m.record("you", "kept AI access off")
+			case "ctrl+c":
+				return m, tea.Quit
+			}
+			return m, nil
+		}
 		if m.inv == nil {
 			if key.Matches(msg, keys.quit) {
 				return m, tea.Quit
 			}
 			return m, nil
+		}
+		// Typing in the chat
+		if m.chat.focused && m.password == nil {
+			if msg.String() == "ctrl+c" {
+				return m, tea.Quit
+			}
+			return m.chatKey(msg)
 		}
 		// A button's plan is open: only going back or quitting
 		// Typing the root password
@@ -416,6 +490,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.plan != nil {
 			switch {
 			case msg.String() == "enter" && m.plan.live:
+				m.aiStarted = false
+				m.record("you", "started "+m.plan.label)
 				return m, m.run(*m.plan)
 			case key.Matches(msg, keys.back):
 				m.plan = nil
@@ -431,15 +507,22 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, tea.Quit
 			case len(msg.String()) == 1 && msg.String() >= "1" && msg.String() <= fmt.Sprint(len(sections)):
 				m.openSection(int(msg.String()[0] - '1'))
+				m.record("you", "opened "+sections[m.section].name)
 				return m, m.requiredByCmd()
 			case key.Matches(msg, keys.next):
-				m.section, m.sub = (m.section+1)%len(sections), 0
-				m.resize()
+				m.openSection((m.section + 1) % len(sections))
+				m.record("you", "opened "+sections[m.section].name)
 				return m, m.requiredByCmd()
 			case key.Matches(msg, keys.prev):
-				m.section, m.sub = (m.section+len(sections)-1)%len(sections), 0
-				m.resize()
+				m.openSection((m.section + len(sections) - 1) % len(sections))
+				m.record("you", "opened "+sections[m.section].name)
 				return m, m.requiredByCmd()
+			case msg.String() == "t":
+				return m, m.toggleChat()
+			case msg.String() == "m":
+				m.ai = (m.ai + 1) % 3
+				m.record("you", "set AI access to "+m.ai.String())
+				return m, nil
 			case key.Matches(msg, keys.right) && len(sections[m.section].cats) > 1:
 				m.sub = (m.sub + 1) % len(sections[m.section].cats)
 				return m, m.requiredByCmd()
@@ -450,6 +533,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case key.Matches(msg, keys.refresh):
 				if !m.refreshing {
 					m.refreshing, m.status = true, ""
+					m.record("you", "refreshed the lists")
 					return m, tea.Batch(load, m.spinner.Tick)
 				}
 				return m, nil
@@ -466,6 +550,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if msg.String() == a.key {
 					a := a
 					m.plan = &a
+					m.record("you", "opened "+a.label)
 					return m, nil
 				}
 			}
@@ -531,6 +616,52 @@ func (m Model) header() string {
 	return lipgloss.NewStyle().Padding(1, 2, 0, 2).Render(title + "   " + sub + "      " + state)
 }
 
+// aiStrip is the full-width line under the header that says what the AI may do,
+// and for a few seconds what it just did. Driving is gold and hard to miss;
+// watching is quiet; off shows nothing.
+func (m Model) aiStrip() string {
+	line := lipgloss.NewStyle().Width(m.width).Padding(0, 2)
+	recent := time.Now().Before(m.bannerUntil)
+	switch {
+	case m.control != "":
+		return line.Render(helpStyle.Render("AI: " + m.control))
+	case m.ai == aiDrive && recent:
+		return line.Background(solar).Foreground(black).Bold(true).Render("◆ AI: " + m.banner)
+	case m.ai == aiDrive:
+		return line.Background(solar).Foreground(black).Bold(true).Render("◆ AI is driving · press m to take back control")
+	case m.ai == aiWatch && recent:
+		return line.Render(updateStyle.Render("◇ AI: " + m.banner))
+	case m.ai == aiWatch:
+		return line.Render(helpStyle.Render("◇ AI is watching · press m to change"))
+	}
+	return ""
+}
+
+// paneBorder is the panes' border colour: gold while the AI drives.
+func (m Model) paneBorder(focused bool) lipgloss.TerminalColor {
+	switch {
+	case m.ai == aiDrive:
+		return solar
+	case focused:
+		return neon
+	}
+	return sunk
+}
+
+// historyView lists what the AI did, from its log, until kalango runs updates.
+func (m Model) historyView(width int) string {
+	lines := []string{helpStyle.Width(width).Render("No updates yet. After kalango's first update, it shows here with the snapshots taken before and after it."), ""}
+	log := readAILog(15)
+	if len(log) == 0 {
+		return strings.Join(append(lines, helpStyle.Render("Nothing done by an AI yet.")), "\n")
+	}
+	lines = append(lines, titleStyle.Render("What the AI did"))
+	for i := len(log) - 1; i >= 0; i-- {
+		lines = append(lines, helpStyle.Render(log[i].Time.Format("2006-01-02 15:04  "))+valueStyle.Render(log[i].What))
+	}
+	return strings.Join(lines, "\n")
+}
+
 func (m Model) sidebar(height int) string {
 	var rows []string
 	for i, s := range sections {
@@ -552,7 +683,7 @@ func (m Model) sidebar(height int) string {
 		}
 		rows = append(rows, "  "+num+nameStyle.Render(name)+countStyle.Render(fmt.Sprintf("%6s", count)))
 	}
-	return paneStyle.Width(sidebarW - 2).Height(height).Render(strings.Join(rows, "\n"))
+	return paneStyle.BorderForeground(m.paneBorder(false)).Width(sidebarW - 2).Height(height).Render(strings.Join(rows, "\n"))
 }
 
 // button draws a key cap and a label: [u] Update…
@@ -689,6 +820,8 @@ func (m Model) page() string {
 	s := sections[m.section]
 	var content string
 	switch {
+	case m.consent:
+		content = consentView(width)
 	case m.running != nil:
 		content = m.runningView(width)
 	case m.password != nil:
@@ -716,18 +849,22 @@ func (m Model) page() string {
 			detailCol := lipgloss.NewStyle().Width(detailW).Height(h).MaxHeight(h).Render(m.detail(detailW))
 			body = lipgloss.JoinHorizontal(lipgloss.Top, listCol, divider, detailCol)
 		} else {
-			body = helpStyle.Width(width).Render("No updates yet. After kalango's first update, it shows here with the snapshots taken before and after it.")
+			body = m.historyView(width)
 		}
 		content = strings.Join(top, "\n") + "\n" + body
 	}
 	content = lipgloss.NewStyle().Width(width).Height(height).MaxHeight(height).Render(content)
-	return focusedPaneStyle.Render(content)
+	return paneStyle.BorderForeground(m.paneBorder(true)).Render(content)
 }
 
 func (m Model) footer() string {
 	k := func(keys, what string) string { return keyStyle.Render(keys) + " " + helpStyle.Render(what) }
 	var parts []string
-	if m.running != nil {
+	if m.consent {
+		parts = []string{k("d", "let it drive"), k("w", "let it watch"), k("n", "keep it off")}
+	} else if m.chat.focused && m.password == nil {
+		parts = []string{k("enter", "send"), k("/done", "end the chat"), k("esc", "back to kalango")}
+	} else if m.running != nil {
 		parts = []string{k("esc", "cancel")}
 	} else if m.password != nil {
 		parts = []string{k("enter", "check the password"), k("esc", "cancel")}
@@ -745,7 +882,7 @@ func (m Model) footer() string {
 		if len(sections[m.section].cats) > 0 {
 			parts = append(parts, k("↑↓", "move"), k("/", "filter"), k("a", "all packages"))
 		}
-		parts = append(parts, k("r", "refresh"), k("w", "waves: "+m.water.mode.String()), k("q", "quit"))
+		parts = append(parts, k("t", "chat"), k("m", "AI: "+m.ai.String()), k("r", "refresh"), k("w", "waves: "+m.water.mode.String()), k("q", "quit"))
 	}
 	// Narrow terminal: drop the least needed hints, keep quit
 	line := strings.Join(parts, helpStyle.Render("  ·  "))
@@ -785,10 +922,16 @@ func (m Model) screen() string {
 		wait := fmt.Sprintf("%s asking zypper and rpm what's installed… %s", m.spinner.View(), helpStyle.Render(time.Since(m.started).Truncate(time.Second).String()))
 		return page.Render(m.header() + "\n\n" + lipgloss.NewStyle().Padding(0, 2).Render(wait))
 	}
-	_, height := m.body()
-	body := lipgloss.JoinHorizontal(lipgloss.Top, m.sidebar(height), " ", m.page())
+	width, height := m.body()
+	right := m.page()
+	sideHeight := height
+	if m.chat.visible {
+		right = lipgloss.JoinVertical(lipgloss.Left, right, m.chatView(width+2))
+		sideHeight += chatHeight
+	}
+	body := lipgloss.JoinHorizontal(lipgloss.Top, m.sidebar(sideHeight), " ", right)
 	return page.Render(lipgloss.JoinVertical(lipgloss.Left,
-		m.header(), lipgloss.NewStyle().Padding(0, 1).Render(body), m.footer()))
+		m.header(), m.aiStrip(), lipgloss.NewStyle().Padding(0, 1).Render(body), m.footer()))
 }
 
 // coreCounts is how many of kalango's packages are installed, out of all it ships.
@@ -939,4 +1082,19 @@ func (m Model) runningView(width int) string {
 func progressBar(percent, width int) string {
 	filled := width * min(max(percent, 0), 100) / 100
 	return okStyle.Render(strings.Repeat("━", filled)) + helpStyle.Render(strings.Repeat("━", width-filled))
+}
+
+// consentView asks the person what the AI that opened kalango may do.
+func consentView(width int) string {
+	return strings.Join([]string{
+		titleStyle.Render("An AI opened kalango"),
+		"",
+		valueStyle.Width(width).Render("It asks to see what kalango shows and to work through it with you. You'll see every step it takes, and it can never type or see your password."),
+		"",
+		keyStyle.Render("[d]") + valueStyle.Render(" let it drive: open sections, run actions, talk with you here"),
+		keyStyle.Render("[w]") + valueStyle.Render(" let it watch: read what's on screen and talk with you, nothing else"),
+		keyStyle.Render("[n]") + valueStyle.Render(" keep it off"),
+		"",
+		helpStyle.Width(width).Render("You can change this any time with m."),
+	}, "\n")
 }

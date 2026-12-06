@@ -27,6 +27,7 @@ type water struct {
 	t                   float64 // phase of the waves
 	speed, speedVel     float64
 	heat, heatVel       float64 // 0 = idle: low, blue; 1 = busy: tall, neon
+	gold, goldVel       float64 // 1 while an AI drives kalango: the waves turn amber
 	speedSpring, heatSp harmonica.Spring
 
 	// The dots of the current frame, 2·cols × 4·rows, with a brightness per dot
@@ -73,14 +74,18 @@ func waterTick() tea.Cmd {
 	return tea.Tick(time.Second/waterFPS, func(time.Time) tea.Msg { return waterTickMsg{} })
 }
 
-// step advances one frame towards the idle or busy look.
-func (w *water) step(busy bool) {
-	speedTarget, heatTarget := idleSpeed, 0.0
+// step advances one frame towards the idle or busy look, in gold while an AI drives.
+func (w *water) step(busy, driving bool) {
+	speedTarget, heatTarget, goldTarget := idleSpeed, 0.0, 0.0
 	if busy {
 		speedTarget, heatTarget = busySpeed, 1.0
 	}
+	if driving {
+		goldTarget = 1
+	}
 	w.speed, w.speedVel = w.speedSpring.Update(w.speed, w.speedVel, speedTarget)
 	w.heat, w.heatVel = w.heatSp.Update(w.heat, w.heatVel, heatTarget)
+	w.gold, w.goldVel = w.heatSp.Update(w.gold, w.goldVel, goldTarget)
 	w.t += w.speed / waterFPS
 }
 
@@ -247,14 +252,19 @@ func (w *water) color(cx int, bright float64) [3]int {
 	idle := mixRGB(deepBlue, dimBlue, bright)
 	across := float64(cx) / float64(max(1, w.cols-1))
 	busy := mixRGB(dimBlue, dimNeon, math.Min(1, across*0.6+bright*0.6))
-	return mixRGB(idle, busy, w.heat)
+	c := mixRGB(idle, busy, w.heat)
+	// An AI driving: the same waves in amber, so the whole screen says so
+	amber := mixRGB(deepAmber, dimSolar, math.Min(1, bright+0.3*w.heat))
+	return mixRGB(c, amber, math.Max(0, math.Min(1, w.gold)))
 }
 
 // The palette, dimmed for a background
 var (
-	deepBlue = rgbOf("#061640")
-	dimBlue  = rgbOf("#1D4BC0") // Electric blue
-	dimNeon  = rgbOf("#2BD47F") // Neon
+	deepBlue  = rgbOf("#061640")
+	deepAmber = rgbOf("#2A1E00")
+	dimSolar  = rgbOf("#C29E2E") // Solar
+	dimBlue   = rgbOf("#1D4BC0") // Electric blue
+	dimNeon   = rgbOf("#2BD47F") // Neon
 )
 
 func rgbOf(hex string) [3]int {
