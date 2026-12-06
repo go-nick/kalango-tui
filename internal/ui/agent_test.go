@@ -1,0 +1,153 @@
+package ui
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+
+	tea "github.com/charmbracelet/bubbletea"
+
+	"github.com/go-nick/kalango-tui/internal/control"
+	"github.com/go-nick/kalango-tui/internal/inventory"
+)
+
+// fakeModel is the app with a small made-up inventory, sized like a terminal.
+func fakeModel(t *testing.T, mode aiMode) Model {
+	t.Setenv("XDG_STATE_HOME", t.TempDir()) // keep the AI log out of the real one
+	inv := &inventory.Inventory{Packages: []inventory.Package{
+		{Name: "quickshell", Version: "0.3.2-1.1", Repo: "kalango", Category: inventory.Core, App: true, Installed: true},
+		{Name: "MozillaFirefox", Version: "158.0.1-1.1", Category: inventory.Base, App: true, Installed: true, NewVersion: "161.0-1.1"},
+		{Name: "libfoo1", Version: "1.0-1.1", Category: inventory.Base, Installed: true},
+		{Name: "kernel-default", Version: "7.3.5-2.2", Category: inventory.Boot, App: true, Installed: true},
+		{Name: "gh", Version: "2.102.0-1.1", Category: inventory.Extras, App: true, Installed: true},
+	}}
+	var m tea.Model = New("")
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+	m, _ = m.Update(loadedMsg{inv: inv})
+	mm := m.(Model)
+	mm.ai = mode
+	return mm
+}
+
+func ask(t *testing.T, m Model, method string, params any) (Model, control.Response) {
+	t.Helper()
+	req := control.Request{ID: 1, Method: method}
+	if params != nil {
+		req.Params, _ = json.Marshal(params)
+	}
+	mm, _, resp := m.handleControl(req)
+	return mm, resp
+}
+
+func TestAIOffRefusesEverything(t *testing.T) {
+	m := fakeModel(t, aiOff)
+	if _, r := ask(t, m, "state", nil); !strings.Contains(r.Error, "pressing m") {
+		t.Fatalf("got %+v", r)
+	}
+}
+
+func TestWatchReadsButCantDrive(t *testing.T) {
+	m := fakeModel(t, aiWatch)
+	_, r := ask(t, m, "state", nil)
+	if r.Error != "" {
+		t.Fatal(r.Error)
+	}
+	var s State
+	json.Unmarshal(r.Result, &s)
+	if s.Section != "Overview" || s.AI != "watching" || s.Counts.SystemUpdates != 1 {
+		t.Fatalf("state %+v", s)
+	}
+	if _, r := ask(t, m, "open", map[string]string{"section": "System"}); !strings.Contains(r.Error, "not drive") {
+		t.Fatalf("watch mode let the AI drive: %+v", r)
+	}
+}
+
+func TestDriveOpensAndSelects(t *testing.T) {
+	m := fakeModel(t, aiDrive)
+	m, r := ask(t, m, "open", map[string]string{"section": "system", "tab": "boot"})
+	if r.Error != "" {
+		t.Fatal(r.Error)
+	}
+	if sections[m.section].name != "System" {
+		t.Fatalf("section %s", sections[m.section].name)
+	}
+	if c, _ := m.current(); c != inventory.Boot {
+		t.Fatalf("tab %v", c)
+	}
+	if m.banner != "opened System › boot" {
+		t.Fatalf("banner %q", m.banner)
+	}
+
+	// A library only shows in the full list: selecting it switches to that
+	m, r = ask(t, m, "select", map[string]string{"package": "libfoo1"})
+	if r.Error != "" {
+		t.Fatal(r.Error)
+	}
+	if p, _ := m.selected(); p.Name != "libfoo1" || !m.all {
+		t.Fatalf("selected %q, all %v", p.Name, m.all)
+	}
+	if _, r := ask(t, m, "select", map[string]string{"package": "nope"}); r.Error == "" {
+		t.Fatal("unknown packages should fail")
+	}
+}
+
+func TestRunStopsAtThePersonsPassword(t *testing.T) {
+	m := fakeModel(t, aiDrive)
+	if _, r := ask(t, m, "run", map[string]string{"action": "Update…"}); !strings.Contains(r.Error, "isn't available yet") {
+		t.Fatalf("placeholder ran: %+v", r)
+	}
+	m, r := ask(t, m, "run", map[string]string{"action": "dry-run"})
+	if r.Error != "" || !m.aiStarted {
+		t.Fatalf("dry run not started: %+v", r)
+	}
+	// sudo needs a password: the password screen opens, for the person
+	var mm tea.Model = m
+	mm, _ = mm.Update(sudoCheckedMsg{needsPassword: true})
+	m = mm.(Model)
+	_, r = ask(t, m, "state", nil)
+	var s State
+	json.Unmarshal(r.Result, &s)
+	if s.Screen != "password" || !strings.Contains(s.WaitingFor, "Agents can't do this") {
+		t.Fatalf("state %+v", s)
+	}
+	if !strings.Contains(m.passwordView(80), "The AI started this") {
+		t.Fatal("the password screen doesn't say the AI started it")
+	}
+	// The AI can't close the person's password screen, nor start anything else
+	if _, r := ask(t, m, "close", nil); !strings.Contains(r.Error, "person's") {
+		t.Fatalf("AI closed the password screen: %+v", r)
+	}
+	if _, r := ask(t, m, "run", map[string]string{"action": "dry-run"}); !strings.Contains(r.Error, "busy") {
+		t.Fatalf("second run allowed: %+v", r)
+	}
+	// Nothing in the state carries what's typed
+	for _, ch := range "hunter2" {
+		mm, _ = mm.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{ch}})
+	}
+	_, r = ask(t, mm.(Model), "state", nil)
+	if strings.Contains(string(r.Result), "hunter2") {
+		t.Fatal("the typed password leaked into the state")
+	}
+}
+
+func TestPersonsActionsAreFollowed(t *testing.T) {
+	m := fakeModel(t, aiWatch)
+	var mm tea.Model = m
+	mm, _ = mm.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("4")})
+	_, r := ask(t, mm.(Model), "state", nil)
+	var s State
+	json.Unmarshal(r.Result, &s)
+	last := s.RecentActivities[len(s.RecentActivities)-1]
+	if last.Who != "you" || last.What != "opened Your apps" || s.Selected.Name != "gh" {
+		t.Fatalf("activities %+v, selected %+v", s.RecentActivities, s.Selected)
+	}
+}
+
+func TestAIActionsAreLogged(t *testing.T) {
+	m := fakeModel(t, aiDrive)
+	ask(t, m, "open", map[string]string{"section": "History"})
+	log := readAILog(10)
+	if len(log) != 1 || log[0].What != "opened History" || log[0].Who != "AI" {
+		t.Fatalf("log %+v", log)
+	}
+}

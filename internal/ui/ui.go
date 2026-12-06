@@ -83,35 +83,48 @@ type requiredByMsg struct {
 
 // Model is the whole app.
 type Model struct {
-	inv        *inventory.Inventory
-	err        error
-	spinner    spinner.Model
-	lists      []list.Model     // one per category, indexed by inventory.Category
-	section    int              // which section of the sidebar is open
-	sub        int              // which category within System
-	plan       *action          // a button's "what will happen" page, when open
-	report     *viewport.Model  // a finished action's report, scrollable, when open
-	reportErr  string           // why an action couldn't finish
-	password   *textinput.Model // asking for the root password, when open
-	passErr    string           // why the last password didn't work
-	running    *running         // a live action in progress
-	all        bool
-	width      int
-	height     int
-	requiredBy map[string][]string
-	started    time.Time
-	water      water
-	refreshing bool      // reloading on request, with the old list still shown
-	loadedAt   time.Time // when the inventory was last read
-	status     string    // a problem with the last refresh
+	inv       *inventory.Inventory
+	err       error
+	spinner   spinner.Model
+	lists     []list.Model     // one per category, indexed by inventory.Category
+	section   int              // which section of the sidebar is open
+	sub       int              // which category within System
+	plan      *action          // a button's "what will happen" page, when open
+	report    *viewport.Model  // a finished action's report, scrollable, when open
+	reportErr string           // why an action couldn't finish
+	password  *textinput.Model // asking for the root password, when open
+	passErr   string           // why the last password didn't work
+	running   *running         // a live action in progress
+
+	// AI agents, through the control socket
+	ai            aiMode     // what agents may do; the person sets it with m
+	control       string     // the socket's state, for the header
+	activities    []activity // what happened lately, by the person or the AI
+	banner        string     // the AI's latest action, shown for a few seconds
+	bannerUntil   time.Time
+	aiStarted     bool            // the open action was started by the AI
+	lastPreview   *update.Preview // the latest dry run, for agents
+	lastPreviewAt time.Time
+	reportText    string // the open report, as drawn
+	all           bool
+	width         int
+	height        int
+	requiredBy    map[string][]string
+	started       time.Time
+	water         water
+	refreshing    bool      // reloading on request, with the old list still shown
+	loadedAt      time.Time // when the inventory was last read
+	status        string    // a problem with the last refresh
 }
 
 // New returns the app, which starts by loading the inventory.
-func New() Model {
+// New returns the app, which starts by loading the inventory. control says whether
+// the control socket is up, for the header: empty when it is, else why not.
+func New(control string) Model {
 	s := spinner.New()
 	s.Spinner = spinner.MiniDot
 	s.Style = lipgloss.NewStyle().Foreground(neon)
-	return Model{spinner: s, requiredBy: map[string][]string{}, started: time.Now(), water: newWater(0, 0)}
+	return Model{spinner: s, requiredBy: map[string][]string{}, started: time.Now(), water: newWater(0, 0), control: control}
 }
 
 func (m Model) Init() tea.Cmd {
@@ -329,16 +342,30 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case dryRunMsg:
 		m.plan = nil
+		who := "you"
+		if m.aiStarted {
+			who = "AI"
+		}
+		m.aiStarted = false
 		width, height := m.body()
 		vp := viewport.New(width, height)
 		if msg.err != nil {
 			m.reportErr = msg.err.Error()
-			vp.SetContent(errorStyle.Render("DUP --dry-run didn't finish") + "\n\n" + valueStyle.Width(width).Render(m.reportErr) + "\n\n" + helpStyle.Render("esc to go back"))
+			m.reportText = errorStyle.Render("DUP --dry-run didn't finish") + "\n\n" + valueStyle.Width(width).Render(m.reportErr) + "\n\n" + helpStyle.Render("esc to go back")
+			m.record(who, "DUP --dry-run didn't finish: "+m.reportErr)
 		} else {
-			vp.SetContent(dryRunReport(msg.preview, m.inv, width))
+			m.reportText = dryRunReport(msg.preview, m.inv, width)
+			m.lastPreview, m.lastPreviewAt = msg.preview, time.Now()
+			m.record(who, fmt.Sprintf("finished DUP --dry-run: %s", plural(msg.preview.Changes(), "change")))
 		}
+		vp.SetContent(m.reportText)
 		m.report = &vp
 		return m, nil
+
+	case ControlMsg:
+		mm, cmd, resp := m.handleControl(msg.Req)
+		msg.Reply <- resp
+		return mm, cmd
 
 	case waterTickMsg:
 		m.water.step(m.busy())
@@ -361,6 +388,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.inv != nil && m.plan == nil && msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft && msg.X <= sidebarW+1 {
 			if row := msg.Y - 3; row >= 0 && row < len(sections) {
 				m.openSection(row)
+				m.record("you", "opened "+sections[m.section].name)
 				return m, m.requiredByCmd()
 			}
 		}
@@ -416,6 +444,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.plan != nil {
 			switch {
 			case msg.String() == "enter" && m.plan.live:
+				m.aiStarted = false
+				m.record("you", "started "+m.plan.label)
 				return m, m.run(*m.plan)
 			case key.Matches(msg, keys.back):
 				m.plan = nil
@@ -431,15 +461,20 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, tea.Quit
 			case len(msg.String()) == 1 && msg.String() >= "1" && msg.String() <= fmt.Sprint(len(sections)):
 				m.openSection(int(msg.String()[0] - '1'))
+				m.record("you", "opened "+sections[m.section].name)
 				return m, m.requiredByCmd()
 			case key.Matches(msg, keys.next):
-				m.section, m.sub = (m.section+1)%len(sections), 0
-				m.resize()
+				m.openSection((m.section + 1) % len(sections))
+				m.record("you", "opened "+sections[m.section].name)
 				return m, m.requiredByCmd()
 			case key.Matches(msg, keys.prev):
-				m.section, m.sub = (m.section+len(sections)-1)%len(sections), 0
-				m.resize()
+				m.openSection((m.section + len(sections) - 1) % len(sections))
+				m.record("you", "opened "+sections[m.section].name)
 				return m, m.requiredByCmd()
+			case msg.String() == "m":
+				m.ai = (m.ai + 1) % 3
+				m.record("you", "set AI access to "+m.ai.String())
+				return m, nil
 			case key.Matches(msg, keys.right) && len(sections[m.section].cats) > 1:
 				m.sub = (m.sub + 1) % len(sections[m.section].cats)
 				return m, m.requiredByCmd()
@@ -450,6 +485,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case key.Matches(msg, keys.refresh):
 				if !m.refreshing {
 					m.refreshing, m.status = true, ""
+					m.record("you", "refreshed the lists")
 					return m, tea.Batch(load, m.spinner.Tick)
 				}
 				return m, nil
@@ -466,6 +502,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if msg.String() == a.key {
 					a := a
 					m.plan = &a
+					m.record("you", "opened "+a.label)
 					return m, nil
 				}
 			}
@@ -528,7 +565,43 @@ func (m Model) header() string {
 	case !m.loadedAt.IsZero():
 		state = helpStyle.Render("read at " + m.loadedAt.Format("15:04:05"))
 	}
-	return lipgloss.NewStyle().Padding(1, 2, 0, 2).Render(title + "   " + sub + "      " + state)
+	return lipgloss.NewStyle().Padding(1, 2, 0, 2).Render(title + "   " + sub + "      " + state + "      " + m.aiBadge())
+}
+
+// aiBadge says in the header what the AI may do, and what it just did.
+func (m Model) aiBadge() string {
+	switch {
+	case m.control != "":
+		return helpStyle.Render("AI: " + m.control)
+	case time.Now().Before(m.bannerUntil):
+		return updateStyle.Render("◆ AI: " + m.banner)
+	case m.ai == aiOff:
+		return helpStyle.Render("AI: off")
+	}
+	return keyStyle.Render("◆ AI " + m.ai.String())
+}
+
+// aiNote tells the person, on the password screen, that the AI started this and
+// can't type the password for them.
+func (m Model) aiNote(width int) string {
+	if !m.aiStarted {
+		return ""
+	}
+	return "\n" + updateStyle.Width(width).Render("The AI started this. Only you can type the password: the AI never sees it.")
+}
+
+// historyView lists what the AI did, from its log, until kalango runs updates.
+func (m Model) historyView(width int) string {
+	lines := []string{helpStyle.Width(width).Render("No updates yet. After kalango's first update, it shows here with the snapshots taken before and after it."), ""}
+	log := readAILog(15)
+	if len(log) == 0 {
+		return strings.Join(append(lines, helpStyle.Render("Nothing done by an AI yet.")), "\n")
+	}
+	lines = append(lines, titleStyle.Render("What the AI did"))
+	for i := len(log) - 1; i >= 0; i-- {
+		lines = append(lines, helpStyle.Render(log[i].Time.Format("2006-01-02 15:04  "))+valueStyle.Render(log[i].What))
+	}
+	return strings.Join(lines, "\n")
 }
 
 func (m Model) sidebar(height int) string {
@@ -716,7 +789,7 @@ func (m Model) page() string {
 			detailCol := lipgloss.NewStyle().Width(detailW).Height(h).MaxHeight(h).Render(m.detail(detailW))
 			body = lipgloss.JoinHorizontal(lipgloss.Top, listCol, divider, detailCol)
 		} else {
-			body = helpStyle.Width(width).Render("No updates yet. After kalango's first update, it shows here with the snapshots taken before and after it.")
+			body = m.historyView(width)
 		}
 		content = strings.Join(top, "\n") + "\n" + body
 	}
@@ -745,7 +818,7 @@ func (m Model) footer() string {
 		if len(sections[m.section].cats) > 0 {
 			parts = append(parts, k("↑↓", "move"), k("/", "filter"), k("a", "all packages"))
 		}
-		parts = append(parts, k("r", "refresh"), k("w", "waves: "+m.water.mode.String()), k("q", "quit"))
+		parts = append(parts, k("m", "AI: "+m.ai.String()), k("r", "refresh"), k("w", "waves: "+m.water.mode.String()), k("q", "quit"))
 	}
 	// Narrow terminal: drop the least needed hints, keep quit
 	line := strings.Join(parts, helpStyle.Render("  ·  "))
@@ -904,6 +977,7 @@ func (m Model) passwordView(width int) string {
 		"",
 		valueStyle.Width(width).Render("zypper only answers as root, even for a dry run. openSUSE asks for the root password, not yours."),
 		helpStyle.Width(width).Render("kalango hands it to sudo once, and doesn't keep or write it anywhere."),
+		m.aiNote(width),
 		"",
 		labelStyle.Width(width).Render("Root password"),
 		m.password.View(),
