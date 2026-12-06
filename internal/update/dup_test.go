@@ -145,3 +145,14 @@ func TestMatch(t *testing.T) {
 		}
 	}
 }
+
+// Live: when zypper last refreshed, readable without root.
+func TestReposRefreshedLive(t *testing.T) {
+	if _, err := os.Stat(rawCache); err != nil {
+		t.Skip()
+	}
+	when, err := ReposRefreshed(context.Background())
+	if err != nil || when.IsZero() || when.After(time.Now()) {
+		t.Fatalf("%v, %v", when, err)
+	}
+}

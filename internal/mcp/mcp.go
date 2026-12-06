@@ -123,7 +123,7 @@ func register(s *mcp.Server, socket string) {
 		return result(out, nil)
 	})
 	add(s, socket, &mcp.Tool{Name: "kalango_install", Title: "Install a package",
-		Description: "Ask to install one or more packages: kalango lists them for the person, who installs them all with one enter, then types the root password if sudo asks. They go in one zypper transaction. Packages already installed or unknown are skipped; if nothing is left, this fails at once. Only when the person asked for it. Find exact names with kalango_search. A listening agent gets the outcome as an event.",
+		Description: "Ask to install one or more packages: kalango lists them for the person, who installs them all with one enter, then types the root password if sudo asks. They go in one zypper transaction. Packages already installed are skipped; if nothing is left, this fails at once. A package missing from the package lists may be newer than them: kalango keeps the list open, so the person can refresh them (ctrl+r) and look again, or say no. Only when the person asked for it. Find exact names with kalango_search. A listening agent gets the outcome as an event.",
 		Annotations: drives}, "install", func(in installInput) any { return map[string][]string{"packages": in.Packages} })
 	mcp.AddTool(s, &mcp.Tool{Name: "kalango_lock", Title: "Keep or release a package",
 		Description: "Lock a package so zypper never updates or removes it, for example one the update would remove; or release it with unlock. It needs the root password, which only the person can type in kalango. Then check kalango_state: its note says how it went, and locked lists the locks.",

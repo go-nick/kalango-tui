@@ -127,8 +127,9 @@ type State struct {
 	RecentActivities []activity    `json:"recentActivities"`
 	Buttons          []buttonBrief `json:"buttons"`
 	Chat             chatBrief     `json:"chat"`
-	Note             string        `json:"note,omitempty"` // the outcome of the last lock change
-	Locked           []string      `json:"locked"`         // packages zypper keeps as they are
+	Note             string        `json:"note,omitempty"`            // the outcome of the last lock change
+	Locked           []string      `json:"locked"`                    // packages zypper keeps as they are
+	ListsFrom        time.Time     `json:"packageListsFrom,omitzero"` // when the package lists were last downloaded
 }
 
 type pkgBrief struct {
@@ -183,6 +184,7 @@ func (m Model) state() State {
 		s.Selected = &pkgBrief{p.Name, p.Version, p.Category.String(), status}
 	}
 	s.Note = plain(m.lockNote)
+	s.ListsFrom = m.reposAt
 	s.Locked = []string{}
 	for name := range m.locks {
 		s.Locked = append(s.Locked, name)

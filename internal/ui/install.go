@@ -83,13 +83,13 @@ func (m *Model) openFinder(term string) tea.Cmd {
 	m.finder = newFinder(term)
 	if m.packages == nil {
 		if m.packagesLoading {
-			return nil
+			return loadReposAge
 		}
 		m.packagesLoading = true
-		return tea.Batch(loadPackages, m.spinner.Tick)
+		return tea.Batch(loadPackages, loadReposAge, m.spinner.Tick)
 	}
 	m.match()
-	return nil
+	return loadReposAge
 }
 
 // match finds what the search box says, as the person types.
@@ -127,6 +127,9 @@ func (m Model) finderKey(msg tea.KeyMsg) (Model, tea.Cmd) {
 	switch msg.String() {
 	case "esc":
 		m.finder = nil
+	case "ctrl+r":
+		m.record("you", "asked to refresh the repositories")
+		return m, m.startPrivileged(refreshPrivileged)
 	case "up", "ctrl+p":
 		if f.index > 0 {
 			f.index--
@@ -160,6 +163,7 @@ func (m Model) finderView(width, height int) string {
 	lines := []string{
 		titleStyle.Render("Install"),
 		subtitleStyle.Width(width).Render("Search openSUSE's repositories and kalango's. zypper adds what the package needs."),
+		m.listsAge(width),
 		"",
 		f.input.View(),
 		"",
@@ -315,13 +319,13 @@ func (m *Model) askBatch(names []string) tea.Cmd {
 	m.batch = &batch{names: names}
 	if m.packages != nil {
 		m.checkBatch()
-		return nil
+		return loadReposAge
 	}
 	if m.packagesLoading {
-		return nil
+		return loadReposAge
 	}
 	m.packagesLoading = true
-	return tea.Batch(loadPackages, m.spinner.Tick)
+	return tea.Batch(loadPackages, loadReposAge, m.spinner.Tick)
 }
 
 // checkBatch sorts the asked-for packages: to install, already installed, unknown.
@@ -346,6 +350,11 @@ func (m *Model) checkBatch() {
 		}
 	}
 	b.ready = true
+	// Unknown packages may only be newer than the package lists, however recent:
+	// the list stays open, so the person can refresh and look again, or say no
+	if len(b.missing) > 0 {
+		return
+	}
 	if len(b.install) == 0 {
 		what := "nothing to install"
 		if len(b.already) > 0 {
@@ -363,6 +372,9 @@ func (m *Model) checkBatch() {
 func (m Model) batchKey(msg tea.KeyMsg) (Model, tea.Cmd) {
 	b := m.batch
 	switch msg.String() {
+	case "ctrl+r":
+		m.record("you", "asked to refresh the repositories")
+		return m, m.startPrivileged(refreshPrivileged)
 	case "esc":
 		m.batch, m.aiStarted = nil, false
 		m.record("you", "said no to installing "+strings.Join(b.names, ", "))
@@ -399,7 +411,12 @@ func (m Model) batchView(width int) string {
 		lines = append(lines, "", okStyle.Width(width).Render("✓ already installed, skipped: "+strings.Join(b.already, ", ")))
 	}
 	if len(b.missing) > 0 {
-		lines = append(lines, "", errorStyle.Width(width).Render("✗ no repository has these, skipped: "+strings.Join(b.missing, ", ")))
+		lines = append(lines, "", errorStyle.Width(width).Render("✗ not in the package lists, skipped: "+strings.Join(b.missing, ", ")),
+			m.listsAge(width))
+	}
+	if len(b.install) == 0 {
+		lines = append(lines, "", keyStyle.Render("ctrl+r")+valueStyle.Render(" to refresh and look again")+helpStyle.Render("    esc to say no"))
+		return strings.Join(lines, "\n")
 	}
 	all := "it"
 	if len(b.install) > 1 {

@@ -25,9 +25,12 @@ type privileged struct {
 	unlock  bool
 	dup     bool     // the real update
 	install []string // packages to install, in one go
+	refresh bool     // download the package lists again
 }
 
-func (p privileged) isDryRun() bool { return p.lock == "" && !p.dup && len(p.install) == 0 }
+func (p privileged) isDryRun() bool {
+	return p.lock == "" && !p.dup && len(p.install) == 0 && !p.refresh
+}
 
 func installPrivileged(names []string) privileged {
 	what := strings.Join(names, ", ")
@@ -82,6 +85,9 @@ func (m *Model) runPending(password string) tea.Cmd {
 	}
 	if p.isDryRun() {
 		return m.startDryRun(password)
+	}
+	if p.refresh {
+		return m.startRefreshRepos(password)
 	}
 	if len(p.install) > 0 {
 		if !m.installConfirmed { // never without the person's enter on the package
