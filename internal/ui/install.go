@@ -18,21 +18,19 @@ import (
 
 type finder struct {
 	input    textinput.Model
-	term     string // what the results are for
 	results  []update.Found
 	index    int
-	typing   bool // the search box has the keys; otherwise the results do
-	busy     bool
+	busy     bool // asking zypper about the picked package
 	err      string
 	picked   *update.Found  // the package being looked at
-	autoPick string         // an agent asked for this package: open it when found
 	offers   []update.Offer // its versions and repositories
+	autoPick string         // an agent asked for this package: open it when found
 }
 
-type foundMsg struct {
-	term    string
-	results []update.Found
-	err     error
+// packagesMsg brings the repositories' whole package list, read once.
+type packagesMsg struct {
+	all []update.Found
+	err error
 }
 
 type offersMsg struct {
@@ -48,23 +46,25 @@ type installDoneMsg struct {
 	log    string
 }
 
+// shownResults is how many matches the search keeps: more than fit on a screen.
+const shownResults = 50
+
 func newFinder(term string) *finder {
 	in := textinput.New()
-	in.Placeholder = "a package name, like krohnkite"
+	in.Placeholder = "type a name or what it does, like kron or tiling"
 	in.Prompt = "› "
 	in.CharLimit = 100
 	in.SetValue(term)
+	in.CursorEnd()
 	in.Focus()
-	return &finder{input: in, typing: true}
+	return &finder{input: in}
 }
 
-func search(term string) tea.Cmd {
-	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-		defer cancel()
-		results, err := update.Search(ctx, term)
-		return foundMsg{term, results, err}
-	}
+func loadPackages() tea.Msg {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	all, err := update.Packages(ctx)
+	return packagesMsg{all, err}
 }
 
 func loadOffers(name string) tea.Cmd {
@@ -76,31 +76,42 @@ func loadOffers(name string) tea.Cmd {
 	}
 }
 
-// openFinder opens the search, searching straight away when given a word.
+// openFinder opens the search, with a word already typed if given. The package
+// list is read once; from then on every key matches it at once.
 func (m *Model) openFinder(term string) tea.Cmd {
 	m.closeScreens()
 	m.finder = newFinder(term)
-	if term == "" {
-		return nil
+	if m.packages == nil {
+		if m.packagesLoading {
+			return nil
+		}
+		m.packagesLoading = true
+		return tea.Batch(loadPackages, m.spinner.Tick)
 	}
-	m.finder.busy, m.finder.typing = true, false
-	return tea.Batch(search(term), m.spinner.Tick)
+	m.match()
+	return nil
+}
+
+// match finds what the search box says, as the person types.
+func (m *Model) match() {
+	f := m.finder
+	f.results, f.index = update.Match(m.packages, f.input.Value(), shownResults), 0
 }
 
 // pick opens a package's details, ready to install with enter.
 func (m *Model) pick(f update.Found) tea.Cmd {
-	m.finder.picked, m.finder.offers, m.finder.busy = &f, nil, true
+	m.finder.picked, m.finder.offers, m.finder.busy, m.finder.err = &f, nil, true, ""
 	return tea.Batch(loadOffers(f.Name), m.spinner.Tick)
 }
 
 func (m Model) finderKey(msg tea.KeyMsg) (Model, tea.Cmd) {
 	f := m.finder
-	switch {
 	// A package's details: enter installs it
-	case f.picked != nil:
+	if f.picked != nil {
 		switch msg.String() {
 		case "esc":
 			f.picked, f.offers, f.err = nil, nil, ""
+			m.aiStarted = false
 		case "enter":
 			if f.busy || f.picked.Installed || len(f.offers) == 0 {
 				return m, nil
@@ -111,53 +122,32 @@ func (m Model) finderKey(msg tea.KeyMsg) (Model, tea.Cmd) {
 			return m, m.startPrivileged(installPrivileged(f.picked.Name))
 		}
 		return m, nil
-	// The search box
-	case f.typing:
-		switch msg.String() {
-		case "esc":
-			m.finder = nil
-		case "enter":
-			term := strings.TrimSpace(f.input.Value())
-			if term == "" {
-				return m, nil
-			}
-			f.busy, f.typing, f.err = true, false, ""
-			m.record("you", "searched for "+term)
-			return m, tea.Batch(search(term), m.spinner.Tick)
-		case "down":
-			if len(f.results) > 0 {
-				f.typing = false
-				f.input.Blur()
-			}
-		default:
-			var cmd tea.Cmd
-			f.input, cmd = f.input.Update(msg)
-			return m, cmd
-		}
-		return m, nil
 	}
-	// The results
+	// The search box keeps the keys; arrows move through the results
 	switch msg.String() {
 	case "esc":
 		m.finder = nil
-	case "up", "k":
+	case "up", "ctrl+p":
 		if f.index > 0 {
 			f.index--
-		} else {
-			f.typing = true
-			f.input.Focus()
 		}
-	case "down", "j":
+	case "down", "ctrl+n":
 		if f.index < len(f.results)-1 {
 			f.index++
 		}
-	case "/", "s":
-		f.typing = true
-		f.input.Focus()
 	case "enter":
-		if len(f.results) > 0 && !f.busy {
+		if len(f.results) > 0 {
+			m.record("you", "looked at "+f.results[f.index].Name)
 			return m, m.pick(f.results[f.index])
 		}
+	default:
+		var cmd tea.Cmd
+		before := f.input.Value()
+		f.input, cmd = f.input.Update(msg)
+		if f.input.Value() != before && m.packages != nil {
+			m.match()
+		}
+		return m, cmd
 	}
 	return m, nil
 }
@@ -174,13 +164,16 @@ func (m Model) finderView(width, height int) string {
 		f.input.View(),
 		"",
 	}
+	term := strings.TrimSpace(f.input.Value())
 	switch {
-	case f.busy:
-		lines = append(lines, keyStyle.Render(m.spinner.View())+helpStyle.Render(" searching…"))
+	case m.packagesLoading:
+		lines = append(lines, keyStyle.Render(m.spinner.View())+helpStyle.Render(" reading the package list…"))
 	case f.err != "":
 		lines = append(lines, errorStyle.Width(width).Render(f.err))
-	case f.term != "" && len(f.results) == 0:
-		lines = append(lines, helpStyle.Render("Nothing matches "+f.term+"."))
+	case term == "":
+		lines = append(lines, helpStyle.Render(fmt.Sprintf("%d packages to search.", len(m.packages))))
+	case len(f.results) == 0:
+		lines = append(lines, helpStyle.Render("Nothing matches "+term+"."))
 	}
 	// As many results as fit, keeping the selected one in view
 	room := max(height-len(lines)-1, 3)
@@ -192,7 +185,7 @@ func (m Model) finderView(width, height int) string {
 			mark = okStyle.Render("✓ ")
 		}
 		line := ansi.Truncate(mark+r.Name+helpStyle.Render("  "+r.Summary), width-2, "…")
-		if i == f.index && !f.typing {
+		if i == f.index {
 			lines = append(lines, barStyle.Render("▌")+selNameStyle.Render(line))
 		} else {
 			lines = append(lines, " "+nameStyle.Render(line))

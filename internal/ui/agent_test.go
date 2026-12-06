@@ -554,19 +554,28 @@ func TestInstallFromSearch(t *testing.T) {
 	var mm tea.Model = m
 	mm, _ = mm.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("i")})
 	m = mm.(Model)
-	if m.finder == nil || !m.finder.typing {
+	if m.finder == nil || !m.packagesLoading {
 		t.Fatalf("i didn't open the search: %+v", m.finder)
 	}
-	// Typing t goes into the search box, not to the chat
-	mm, _ = mm.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("t")})
-	if m = mm.(Model); m.finder.input.Value() != "t" || m.chat.focused {
-		t.Fatalf("t: %q, chat %v", m.finder.input.Value(), m.chat.focused)
+	mm, _ = mm.Update(packagesMsg{all: []update.Found{{Name: "krohnkite", Summary: "A dynamic tiling extension for KWin 6"}, {Name: "kronometer"}, {Name: "gh", Installed: true}}})
+	// Results as you type, no enter: t and k go into the box, not to the chat or the list
+	for _, r := range "tk" {
+		mm, _ = mm.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
 	}
-	mm, _ = mm.Update(foundMsg{term: "kroh", results: []update.Found{{Name: "krohnkite", Summary: "A dynamic tiling extension for KWin 6"}, {Name: "gh", Installed: true}}})
+	if m = mm.(Model); m.finder.input.Value() != "tk" || m.chat.focused {
+		t.Fatalf("typing: %q, chat %v", m.finder.input.Value(), m.chat.focused)
+	}
+	mm, _ = mm.Update(tea.KeyMsg{Type: tea.KeyBackspace})
+	mm, _ = mm.Update(tea.KeyMsg{Type: tea.KeyBackspace})
+	for _, r := range "kron" {
+		mm, _ = mm.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
 	m = mm.(Model)
-	if v := plain(m.screen()); !strings.Contains(v, "krohnkite  A dynamic tiling") || !strings.Contains(v, "✓ gh") {
+	if v := plain(m.screen()); !strings.Contains(v, "kronometer") || !strings.Contains(v, "krohnkite  A dynamic tiling") {
 		t.Fatalf("results:\n%s", v)
 	}
+	// kronometer starts with kron, so it's first: ↓ to krohnkite
+	mm, _ = mm.Update(tea.KeyMsg{Type: tea.KeyDown})
 	mm, _ = mm.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	mm, _ = mm.Update(offersMsg{name: "krohnkite", offers: []update.Offer{{Version: "0.9.10.0-1.1", Repo: "Main Repository (OSS)"}}})
 	if v := plain(mm.(Model).screen()); !strings.Contains(v, "0.9.10.0-1.1") || !strings.Contains(v, "enter to install") {
@@ -598,7 +607,7 @@ func TestAIInstallWaitsForTheEnter(t *testing.T) {
 		t.Fatalf("install: %+v", r)
 	}
 	var mm tea.Model = m
-	mm, _ = mm.Update(foundMsg{term: "krohnkite", results: []update.Found{{Name: "krohnkite"}}})
+	mm, _ = mm.Update(packagesMsg{all: []update.Found{{Name: "krohnkite"}}})
 	mm, _ = mm.Update(offersMsg{name: "krohnkite", offers: []update.Offer{{Version: "1", Repo: "OSS"}}})
 	m = mm.(Model)
 	if m.finder.picked == nil || m.pending != nil {

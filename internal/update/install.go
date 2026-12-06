@@ -27,14 +27,11 @@ type Offer struct {
 // maxFound keeps a vague search readable.
 const maxFound = 50
 
-// Search asks zypper which packages have the word in their name, as "zypper
-// search" does. It needs no root.
-func Search(ctx context.Context, term string) ([]Found, error) {
-	term = strings.TrimSpace(term)
-	if term == "" {
-		return nil, nil
-	}
-	out, err := zypperXML(ctx, "search", "-t", "package", "--", term)
+// Packages reads every package the repositories offer, once: name, summary, and
+// whether it's installed. About 50,000 on Tumbleweed, in under two seconds, so
+// matching can happen as the person types. It needs no root.
+func Packages(ctx context.Context) ([]Found, error) {
+	out, err := zypperXML(ctx, "search", "-t", "package")
 	if err != nil {
 		return nil, err
 	}
@@ -46,27 +43,119 @@ func Search(ctx context.Context, term string) ([]Found, error) {
 		} `xml:"search-result>solvable-list>solvable"`
 	}
 	if err := xml.Unmarshal(out, &doc); err != nil {
-		return nil, fmt.Errorf("reading zypper's search: %w", err)
+		return nil, fmt.Errorf("reading zypper's package list: %w", err)
 	}
-	var found []Found
+	all := make([]Found, 0, len(doc.Solvables))
 	for _, s := range doc.Solvables {
-		found = append(found, Found{s.Name, s.Summary, s.Status == "installed"})
+		all = append(all, Found{s.Name, s.Summary, s.Status == "installed"})
 	}
-	// The exact name first, then names starting with the word, then the rest
-	rank := func(f Found) int {
-		switch {
-		case f.Name == term:
-			return 0
-		case strings.HasPrefix(f.Name, term):
-			return 1
+	return all, nil
+}
+
+// Search reads the package list and matches it; see Match.
+func Search(ctx context.Context, term string) ([]Found, error) {
+	all, err := Packages(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return Match(all, term, maxFound), nil
+}
+
+// Match finds the packages a person most likely means, best first. Every word must
+// match the name or the summary. In the name, best is the exact name, then names
+// starting with the word, then containing it, then containing its letters in order
+// (kron finds krohnkite); a word only in the summary counts least. Shorter names
+// win ties: they're usually the main package, not a plugin or a library.
+func Match(all []Found, term string, limit int) []Found {
+	words := strings.Fields(strings.ToLower(term))
+	if len(words) == 0 {
+		return nil
+	}
+	type hit struct {
+		f     Found
+		score int
+	}
+	var hits []hit
+	for _, f := range all {
+		name, summary := strings.ToLower(f.Name), strings.ToLower(f.Summary)
+		total := 0
+		for _, w := range words {
+			s := wordScore(w, name, summary)
+			if s == 0 {
+				total = 0
+				break
+			}
+			total += s
 		}
-		return 2
+		if total > 0 {
+			hits = append(hits, hit{f, total*100 - len(f.Name) - subPackage(name)})
+		}
 	}
-	sort.SliceStable(found, func(i, j int) bool { return rank(found[i]) < rank(found[j]) })
-	if len(found) > maxFound {
-		found = found[:maxFound]
+	sort.SliceStable(hits, func(i, j int) bool { return hits[i].score > hits[j].score })
+	var out []Found
+	seen := map[string]bool{}
+	for _, h := range hits {
+		if !seen[h.f.Name] { // the same package from two repositories: once
+			seen[h.f.Name] = true
+			out = append(out, h.f)
+			if len(out) == limit {
+				break
+			}
+		}
 	}
-	return found, nil
+	return out
+}
+
+func wordScore(w, name, summary string) int {
+	switch {
+	case name == w:
+		return 50
+	case strings.HasPrefix(name, w):
+		return 40
+	case strings.HasSuffix(name, w): // MozillaFirefox for firefox
+		return 38
+	case strings.Contains(name, w):
+		return 30
+	case len(w) >= 3 && inOrder(w, name):
+		return 20
+	case strings.Contains(summary, w):
+		return 10
+	}
+	return 0
+}
+
+// subPackages are parts of another package: translations, headers, docs. They
+// rarely are what a person searches for, so they go below the package itself.
+var subPackages = []string{"-lang", "-devel", "-doc", "-docs", "-debuginfo", "-debugsource", "-32bit", "-branding-", "-translations", "-test", "-tests", "-examples", "-static"}
+
+func subPackage(name string) int {
+	for _, s := range subPackages {
+		if strings.Contains(name, s) {
+			return 1500
+		}
+	}
+	return 0
+}
+
+// inOrder says whether every letter of w appears in s, in order, and close together:
+// the match spans at most twice the word, so "kron" finds "krohnkite" but not any
+// long name that happens to hold a k, an r, an o and an n.
+func inOrder(w, s string) bool {
+	for start := 0; start < len(s); start++ {
+		if s[start] != w[0] {
+			continue
+		}
+		i := 1
+		for j := start + 1; j < len(s) && i < len(w) && j-start < 2*len(w); j++ {
+			if s[j] == w[i] {
+				i++
+			}
+		}
+		if i == len(w) {
+			return true
+		}
+	}
+	return false
 }
 
 // Offers lists the versions of one package and their repositories.

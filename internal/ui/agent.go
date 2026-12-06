@@ -445,6 +445,14 @@ func (m Model) handleControl(req control.Request) (Model, tea.Cmd, control.Respo
 		}
 		cmd := m.openFinder(params.Package)
 		m.finder.autoPick = params.Package
+		if m.packages != nil { // the list is already here: open the package now
+			for _, r := range m.finder.results {
+				if r.Name == params.Package {
+					m.finder.autoPick = ""
+					cmd = m.pick(r)
+				}
+			}
+		}
 		m.aiStarted = true
 		m.record("AI", "asked to install "+params.Package+": waiting for your enter")
 		mm, _, r := ok(map[string]string{"waiting": "install " + params.Package, "next": "kalango shows the person the package; it's installed only when they press enter there, and may ask for the root password. Wait for the event in kalango_listen, or poll kalango_state."})

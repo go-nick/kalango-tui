@@ -119,7 +119,9 @@ type Model struct {
 	dupConfirmed     bool            // the person pressed enter on the update's summary
 	finder           *finder         // searching for a package to install
 	installConfirmed bool            // the person pressed enter on the package to install
-	consent          bool            // an agent opened kalango and the person hasn't answered yet
+	packages         []update.Found  // every package the repositories offer, read once for the search
+	packagesLoading  bool
+	consent          bool // an agent opened kalango and the person hasn't answered yet
 	all              bool
 	width            int
 	height           int
@@ -406,19 +408,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m.Update(dryRunMsg{preview: msg.event.Preview, err: msg.event.Err})
 
-	case foundMsg:
+	case packagesMsg:
+		m.packagesLoading = false
+		if msg.err == nil {
+			m.packages = msg.all
+		}
 		if f := m.finder; f != nil {
-			f.busy, f.term, f.results, f.index, f.err = false, msg.term, msg.results, 0, ""
 			if msg.err != nil {
-				f.err = msg.err.Error()
+				f.err = "Couldn't read the package list: " + msg.err.Error()
+				return m, nil
 			}
-			if len(f.results) == 0 {
-				f.typing = true
-				f.input.Focus()
-			} else { // the results take the keys: ↑↓ and enter
-				f.typing = false
-				f.input.Blur()
-			}
+			m.match()
 			// An agent asked for this package: open it, for the person's enter
 			for _, r := range f.results {
 				if f.autoPick != "" && r.Name == f.autoPick {
@@ -460,6 +460,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.record(who, what)
 		m.notify(what, "tell the person how it went, in plain words")
+		m.packages = nil // what's installed changed
 		m.refreshing = true
 		return m, tea.Batch(load, loadLocks, m.spinner.Tick)
 
@@ -549,7 +550,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case spinner.TickMsg:
-		if (m.inv == nil && m.err == nil) || m.refreshing || m.running != nil || (m.password != nil && m.passErr == "checking…") || m.chatPending() || (m.finder != nil && m.finder.busy) {
+		if (m.inv == nil && m.err == nil) || m.refreshing || m.running != nil || (m.password != nil && m.passErr == "checking…") || m.chatPending() || (m.finder != nil && m.finder.busy) || m.packagesLoading {
 			var cmd tea.Cmd
 			m.spinner, cmd = m.spinner.Update(msg)
 			return m, cmd
@@ -611,7 +612,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		// t reaches the chat from anywhere: a report, a plan, a running action.
 		// Only typing a password or a filter keeps the letter for itself.
-		if msg.String() == "t" && m.password == nil && (m.finder == nil || !m.finder.typing) {
+		if msg.String() == "t" && m.password == nil && (m.finder == nil || m.finder.picked != nil) {
 			if l := m.currentList(); l == nil || l.FilterState() != list.Filtering || m.report != nil || m.plan != nil {
 				return m, m.toggleChat()
 			}
@@ -1095,10 +1096,8 @@ func (m Model) footer() string {
 		parts = []string{k("enter", "check the password"), k("esc", "cancel")}
 	} else if f := m.finder; f != nil && f.picked != nil {
 		parts = []string{k("enter", "install"), k("esc", "back to the results")}
-	} else if f != nil && f.typing {
-		parts = []string{k("enter", "search"), k("↓", "the results"), k("esc", "close")}
 	} else if f != nil {
-		parts = []string{k("↑↓", "choose"), k("enter", "look at it"), k("s", "search again"), k("esc", "close")}
+		parts = []string{helpStyle.Render("type to search"), k("↑↓", "choose"), k("enter", "look at it"), k("esc", "close")}
 	} else if m.report != nil {
 		parts = []string{k("↑↓ pgup pgdn", "scroll"), k("k", "keep or release packages"), k("l", "run the dry run again")}
 		if m.lastPreview != nil {
