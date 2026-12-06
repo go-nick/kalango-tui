@@ -183,6 +183,11 @@ func parse(data []byte) (*Preview, error) {
 			Type string `xml:"type,attr"`
 			Text string `xml:",chardata"`
 		} `xml:"message"`
+		// When zypper can't work out a request, non-interactive, it still writes the
+		// question it would ask: the problem and the solutions it would offer
+		Prompts []struct {
+			Description string `xml:"description"`
+		} `xml:"prompt"`
 		Summary *struct {
 			DownloadSize int64      `xml:"download-size,attr"`
 			NeedReboot   bool       `xml:"need-reboot,attr"`
@@ -201,6 +206,11 @@ func parse(data []byte) (*Preview, error) {
 	for _, m := range doc.Messages {
 		if m.Type == "error" {
 			p.Problems = append(p.Problems, strings.TrimSpace(m.Text))
+		}
+	}
+	for _, pr := range doc.Prompts {
+		if d := strings.TrimSpace(pr.Description); d != "" {
+			p.Problems = append(p.Problems, d)
 		}
 	}
 	if s := doc.Summary; s != nil {

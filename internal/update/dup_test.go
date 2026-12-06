@@ -156,3 +156,21 @@ func TestReposRefreshedLive(t *testing.T) {
 		t.Fatalf("%v, %v", when, err)
 	}
 }
+
+// zypper's question, when it can't install something, is the explanation
+func TestProblemsFromAPrompt(t *testing.T) {
+	p, err := parse([]byte(`<?xml version='1.0'?>
+<stream>
+<message type="info">Resolving package dependencies...</message>
+<prompt id="1">
+<description>Problem: 1: Detailed information: 
+- nothing provides &apos;cascadia-fonts&apos; needed by the to be installed kalango-settings-1.0-1.1.noarch
+ Solution 1: do not install kalango-settings-1.0-1.1.noarch
+</description>
+<text>Choose from above solutions by number or cancel</text>
+</prompt>
+</stream>`))
+	if err != nil || len(p.Problems) != 1 || !strings.Contains(p.Problems[0], "nothing provides 'cascadia-fonts'") {
+		t.Fatalf("problems %q, %v", p.Problems, err)
+	}
+}
