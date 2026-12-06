@@ -612,6 +612,7 @@ func TestAIInstallsSeveralWithOneEnter(t *testing.T) {
 	if r.Error != "" || m.batch == nil || len(m.batch.install) != 2 {
 		t.Fatalf("install: %+v, batch %+v", r, m.batch)
 	}
+	m.pending = nil // the refresh kalango starts for "nope" has its own test
 	v := plain(m.screen())
 	for _, want := range []string{"Install 2 packages", "jetbrains-mono-fonts  Typeface for developers", "already installed, skipped: hack-fonts", "not in the package lists, skipped: nope", "enter to install all 2"} {
 		if !strings.Contains(v, want) {
@@ -643,26 +644,16 @@ func TestAIInstallWaitsForThePackageList(t *testing.T) {
 	}
 }
 
-func TestRefreshFindsANewPackage(t *testing.T) {
+func TestAgentInstallRefreshesByItself(t *testing.T) {
 	m := fakeModel(t, aiDrive)
 	m.packages = []update.Found{{Name: "krohnkite"}}
 	m.reposAt = time.Now().Add(-10 * time.Minute) // however recent, the package may be newer
-	// The agent asks for a package newer than the lists: the list stays open for a refresh
+	// The agent asks for a package the lists don't have: kalango refreshes them itself
 	m, r := ask(t, m, "install", map[string][]string{"packages": {"kalango-wallpapers"}})
-	if r.Error != "" || m.batch == nil {
-		t.Fatalf("install: %+v, batch %+v", r, m.batch)
-	}
-	v := plain(m.screen())
-	for _, want := range []string{"not in the package lists, skipped: kalango-wallpapers", "Package lists from 10 min ago", "ctrl+r to refresh and look again"} {
-		if !strings.Contains(v, want) {
-			t.Fatalf("screen misses %q:\n%s", want, v)
-		}
+	if r.Error != "" || m.batch == nil || m.pending == nil || !m.pending.refresh {
+		t.Fatalf("install: %+v, batch %+v, pending %+v", r, m.batch, m.pending)
 	}
 	var mm tea.Model = m
-	mm, _ = mm.Update(tea.KeyMsg{Type: tea.KeyCtrlR})
-	if m = mm.(Model); m.pending == nil || !m.pending.refresh {
-		t.Fatalf("ctrl+r: %+v", m.pending)
-	}
 	mm, _ = mm.Update(sudoCheckedMsg{needsPassword: true})
 	if !strings.Contains(plain(mm.(Model).screen()), "Refresh repositories") {
 		t.Fatal("the password screen doesn't say what it's for")
@@ -673,13 +664,26 @@ func TestRefreshFindsANewPackage(t *testing.T) {
 	m.running = &running{refresh: true, cancel: func() {}}
 	mm = m
 	mm, _ = mm.Update(dryRunEventMsg{update.Event{Done: true}})
-	if m = mm.(Model); m.packages != nil || m.batch == nil || m.batch.ready || !m.packagesLoading {
+	if m = mm.(Model); m.packages != nil || m.batch == nil || m.batch.ready || !m.batch.refreshed {
 		t.Fatalf("after refresh: packages %v, batch %+v", m.packages, m.batch)
 	}
 	mm, _ = mm.Update(reposAgeMsg{at: time.Now()})
 	mm, _ = mm.Update(packagesMsg{all: []update.Found{{Name: "kalango-wallpapers", Summary: "Wallpapers of kalango"}}})
 	if v := plain(mm.(Model).screen()); !strings.Contains(v, "kalango-wallpapers  Wallpapers of kalango") || !strings.Contains(v, "enter to install it") {
 		t.Fatalf("after refresh:\n%s", v)
+	}
+}
+
+func TestAgentInstallRefreshesOnlyOnce(t *testing.T) {
+	m := fakeModel(t, aiDrive)
+	m.packages = []update.Found{{Name: "krohnkite"}}
+	m.batch = &batch{names: []string{"no-such-thing"}, refreshed: true}
+	// Still missing after the refresh: the list stays for the person, no second refresh
+	if cmd := m.checkBatch(); cmd != nil || m.pending != nil || m.batch == nil {
+		t.Fatalf("refreshed again: pending %+v", m.pending)
+	}
+	if v := plain(m.screen()); !strings.Contains(v, "not in the package lists, skipped: no-such-thing") {
+		t.Fatalf("screen:\n%s", v)
 	}
 }
 

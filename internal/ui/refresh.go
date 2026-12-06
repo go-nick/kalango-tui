@@ -57,11 +57,12 @@ func (m *Model) afterRefresh(err error) tea.Cmd {
 		return nil
 	}
 	m.record(who, "refreshed the repositories")
-	m.notify("the person refreshed the repositories", "")
+	m.notify("the package lists were refreshed", "")
 	m.packages = nil
 	cmds := []tea.Cmd{loadReposAge}
 	if b := m.batch; b != nil {
 		cmds = append(cmds, m.askBatch(b.names))
+		m.batch.refreshed = true // once is enough: what's still missing, isn't there
 	} else if m.finder != nil {
 		m.packagesLoading = true
 		cmds = append(cmds, loadPackages, m.spinner.Tick)

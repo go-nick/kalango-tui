@@ -424,7 +424,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.notify("couldn't read the package list: "+msg.err.Error(), "tell the person")
 				return m, nil
 			}
-			m.checkBatch()
+			if cmd := m.checkBatch(); cmd != nil {
+				return m, cmd
+			}
 		}
 		if f := m.finder; f != nil {
 			if msg.err != nil {

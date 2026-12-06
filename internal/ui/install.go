@@ -306,11 +306,12 @@ func installReport(msg installDoneMsg, width int) string {
 // batch is a list of packages an agent asks to install, waiting for the person's
 // one enter: they go in together, in one zypper transaction.
 type batch struct {
-	names   []string // what the agent asked for
-	install []update.Found
-	already []string // installed before: skipped
-	missing []string // no repository has them: skipped
-	ready   bool     // checked against the package list
+	names     []string // what the agent asked for
+	install   []update.Found
+	already   []string // installed before: skipped
+	missing   []string // no repository has them: skipped
+	ready     bool     // checked against the package list
+	refreshed bool     // the package lists were refreshed for it
 }
 
 // askBatch opens the list an agent asked for; it's checked once the package list is here.
@@ -318,8 +319,7 @@ func (m *Model) askBatch(names []string) tea.Cmd {
 	m.closeScreens()
 	m.batch = &batch{names: names}
 	if m.packages != nil {
-		m.checkBatch()
-		return loadReposAge
+		return tea.Batch(m.checkBatch(), loadReposAge)
 	}
 	if m.packagesLoading {
 		return loadReposAge
@@ -330,7 +330,7 @@ func (m *Model) askBatch(names []string) tea.Cmd {
 
 // checkBatch sorts the asked-for packages: to install, already installed, unknown.
 // With nothing left to install, it says so and closes, so no one waits on it.
-func (m *Model) checkBatch() {
+func (m *Model) checkBatch() tea.Cmd {
 	b := m.batch
 	byName := map[string]update.Found{}
 	for _, p := range m.packages {
@@ -353,7 +353,13 @@ func (m *Model) checkBatch() {
 	// Unknown packages may only be newer than the package lists, however recent:
 	// the list stays open, so the person can refresh and look again, or say no
 	if len(b.missing) > 0 {
-		return
+		// The agent's list names packages the lists don't have yet: kalango refreshes
+		// them itself, once, so the person only types the password if sudo asks
+		if !b.refreshed {
+			m.record("AI", "asked to refresh the repositories: "+strings.Join(b.missing, ", ")+" may be newer than the package lists")
+			return m.startPrivileged(refreshPrivileged)
+		}
+		return nil
 	}
 	if len(b.install) == 0 {
 		what := "nothing to install"
@@ -367,6 +373,7 @@ func (m *Model) checkBatch() {
 		m.record("AI", what)
 		m.notify(what, "tell the person")
 	}
+	return nil
 }
 
 func (m Model) batchKey(msg tea.KeyMsg) (Model, tea.Cmd) {
