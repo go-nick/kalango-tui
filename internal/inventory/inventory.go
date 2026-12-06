@@ -31,6 +31,19 @@ const (
 
 var Categories = []Category{Core, Base, Boot, System, Extras}
 
+// MarshalText writes a category by name in JSON: "Core", not 0.
+func (c Category) MarshalText() ([]byte, error) { return []byte(c.String()), nil }
+
+// ParseCategory reads a category name, ignoring case.
+func ParseCategory(name string) (Category, bool) {
+	for _, c := range Categories {
+		if strings.EqualFold(c.String(), name) {
+			return c, true
+		}
+	}
+	return 0, false
+}
+
 func (c Category) String() string {
 	switch c {
 	case Core:
@@ -48,20 +61,20 @@ func (c Category) String() string {
 
 // Package is one installed rpm.
 type Package struct {
-	Name          string
-	Version       string
-	Arch          string
-	Vendor        string
-	Group         string // openSUSE's rpm group, e.g. System/Kernel
-	Summary       string
-	Repo          string
-	NewVersion    string // a newer version a repository offers, if any
-	Installed     bool   // false for kalango packages this machine doesn't have
-	InstallTime   time.Time
-	Category      Category
-	Reason        string // why it is in its category
-	UserInstalled bool   // requested explicitly, not pulled in as a dependency
-	App           bool   // worth listing by default
+	Name          string    `json:"name"`
+	Version       string    `json:"version"`
+	Arch          string    `json:"arch,omitempty"`
+	Vendor        string    `json:"vendor,omitempty"`
+	Group         string    `json:"group,omitempty"` // openSUSE's rpm group, e.g. System/Kernel
+	Summary       string    `json:"summary,omitempty"`
+	Repo          string    `json:"repo"`
+	NewVersion    string    `json:"newVersion,omitempty"` // a newer version a repository offers, if any
+	Installed     bool      `json:"installed"`            // false for kalango packages this machine doesn't have
+	InstallTime   time.Time `json:"installTime,omitzero"`
+	Category      Category  `json:"category"`
+	Reason        string    `json:"reason"`        // why it is in its category
+	UserInstalled bool      `json:"userInstalled"` // requested explicitly, not pulled in as a dependency
+	App           bool      `json:"app"`           // worth listing by default
 }
 
 // Inventory is everything installed, sorted by name.
