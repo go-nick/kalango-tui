@@ -1,6 +1,9 @@
 package update
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestParseSummary(t *testing.T) {
 	xml := `<?xml version='1.0'?>
@@ -50,5 +53,24 @@ func TestParseProblem(t *testing.T) {
 func TestParseEmpty(t *testing.T) {
 	if _, err := parse([]byte(`<?xml version='1.0'?><stream></stream>`)); err == nil {
 		t.Fatal("an empty answer should be an error")
+	}
+}
+
+func TestWatchReportsProgress(t *testing.T) {
+	xml := `<?xml version='1.0'?>
+<stream>
+<progress id="1" name="Refreshing repository 'Main Repository (OSS)'" value="40"/>
+<message type="info">Loading repository data...</message>
+<progress id="2" name="Resolving package dependencies"/>
+</stream>`
+	events := make(chan Event, 10)
+	watch(strings.NewReader(xml), events)
+	close(events)
+	var got []Event
+	for e := range events {
+		got = append(got, e)
+	}
+	if len(got) != 3 || got[0].Percent != 40 || got[1].Step != "Loading repository data..." || got[2].Percent != -1 {
+		t.Fatalf("got %+v", got)
 	}
 }

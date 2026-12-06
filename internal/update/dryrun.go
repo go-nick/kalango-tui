@@ -2,10 +2,15 @@
 package update
 
 import (
+	"bytes"
+	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 )
 
@@ -32,22 +37,124 @@ func (p *Preview) Changes() int {
 	return len(p.Upgrade) + len(p.Install) + len(p.Remove) + len(p.Downgrade) + len(p.Reinstall) + len(p.ChangeArch)
 }
 
-// DryRunCommand runs zypper dup --dry-run as root, writing zypper's XML answer to
-// out. It runs in the user's terminal: sudo asks for the password there.
-func DryRunCommand(out string) *exec.Cmd {
-	script := `printf '\nkalango asks zypper what "zypper dup" would change. Nothing is installed.\n' &&
-exec sudo -p 'Root password (zypper only answers as root): ' \
-  zypper --non-interactive --xmlout dup --dry-run > "$1"`
-	return exec.Command("sh", "-c", script, "sh", out)
+// ErrWrongPassword means sudo refused the password.
+var ErrWrongPassword = errors.New("wrong password")
+
+// NeedsPassword reports whether sudo would ask for a password: false when sudo
+// still remembers a recent one.
+func NeedsPassword(ctx context.Context) bool {
+	return exec.CommandContext(ctx, "sudo", "-n", "true").Run() != nil
 }
 
-// ReadPreview reads the XML written by DryRunCommand.
-func ReadPreview(path string) (*Preview, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("reading zypper's answer: %w", err)
+// CheckPassword asks sudo whether the password is right. The password goes to sudo
+// on its standard input, never on the command line, where other users could see it.
+func CheckPassword(ctx context.Context, password string) error {
+	cmd := exec.CommandContext(ctx, "sudo", "-S", "-p", "", "-v")
+	cmd.Stdin = strings.NewReader(password + "\n")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		if strings.Contains(stderr.String(), "incorrect password") || strings.Contains(stderr.String(), "Sorry, try again") {
+			return ErrWrongPassword
+		}
+		return fmt.Errorf("sudo: %s", strings.TrimSpace(stderr.String()))
 	}
-	return parse(data)
+	return nil
+}
+
+// Event is what the dry run reports while it works: a step zypper is on, or the end.
+type Event struct {
+	Step    string // what zypper is doing, in its words
+	Percent int    // progress of that step, -1 when zypper doesn't say
+	Done    bool
+	Preview *Preview
+	Err     error
+}
+
+// DryRun runs zypper dup --dry-run as root in the background and reports each step
+// zypper takes, then its answer. password may be empty when sudo remembers one.
+func DryRun(ctx context.Context, password string) <-chan Event {
+	events := make(chan Event, 16)
+	go func() {
+		defer close(events)
+		args := []string{"-n"}
+		if password != "" {
+			args = []string{"-S", "-p", ""}
+		}
+		args = append(args, "zypper", "--non-interactive", "--xmlout", "dup", "--dry-run")
+		cmd := exec.CommandContext(ctx, "sudo", args...)
+		if password != "" {
+			cmd.Stdin = strings.NewReader(password + "\n")
+		}
+		cmd.Env = append(os.Environ(), "LC_ALL=C")
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			events <- Event{Done: true, Err: err}
+			return
+		}
+		if err := cmd.Start(); err != nil {
+			events <- Event{Done: true, Err: err}
+			return
+		}
+		// Keep everything for the final answer, and watch it go by for progress
+		var all bytes.Buffer
+		watch(io.TeeReader(stdout, &all), events)
+		runErr := cmd.Wait()
+
+		p, err := parse(all.Bytes())
+		if err != nil {
+			if msg := strings.TrimSpace(stderr.String()); msg != "" {
+				err = fmt.Errorf("%v: %s", err, msg)
+			} else if runErr != nil {
+				err = fmt.Errorf("%v (%v)", err, runErr)
+			}
+			events <- Event{Done: true, Err: err}
+			return
+		}
+		events <- Event{Done: true, Preview: p}
+	}()
+	return events
+}
+
+// watch reads zypper's XML as it arrives and reports its progress and messages.
+func watch(r io.Reader, events chan<- Event) {
+	dec := xml.NewDecoder(r)
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			// The rest still lands in the buffer for parsing
+			io.Copy(io.Discard, r)
+			return
+		}
+		start, ok := tok.(xml.StartElement)
+		if !ok {
+			continue
+		}
+		switch start.Name.Local {
+		case "progress":
+			ev := Event{Percent: -1}
+			for _, a := range start.Attr {
+				switch a.Name.Local {
+				case "name":
+					ev.Step = a.Value
+				case "value":
+					if v, err := strconv.Atoi(a.Value); err == nil {
+						ev.Percent = v
+					}
+				}
+			}
+			if ev.Step != "" {
+				events <- ev
+			}
+		case "message":
+			var text string
+			if dec.DecodeElement(&text, &start) == nil && strings.TrimSpace(text) != "" {
+				events <- Event{Step: strings.TrimSpace(text), Percent: -1}
+			}
+		}
+	}
 }
 
 type solvable struct {
@@ -96,8 +203,8 @@ func parse(data []byte) (*Preview, error) {
 		p.DownloadSize, p.NeedReboot = s.DownloadSize, s.NeedReboot
 	}
 	if p.Changes() == 0 && len(p.Problems) == 0 && doc.Summary == nil {
-		// zypper said nothing useful: usually the password was wrong or cancelled
-		return nil, fmt.Errorf("zypper gave no answer; the password may have been cancelled")
+		// zypper said nothing useful: usually sudo didn't let it run
+		return nil, fmt.Errorf("zypper gave no answer")
 	}
 	return p, nil
 }
