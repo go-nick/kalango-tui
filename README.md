@@ -8,6 +8,7 @@ kalango                       open the app
 kalango inventory [--json]    print what's installed
 kalango dup --dry-run --json  print what an update would change (asks for the root password)
 kalango mcp                   let AI agents see and drive the open app (MCP over stdio)
+kalango --ask-ai              open the app for an AI agent: first asks you what it may do
 kalango --version
 ```
 
@@ -37,6 +38,13 @@ claude mcp add kalango -- kalango mcp
 
 Any MCP client works the same way: the command is `kalango mcp`, over stdio. Then open
 `kalango` in a terminal, press `m` until it says **driving**, and ask your agent.
+
+**Working through something together:** ask your agent to open kalango, for example "let's
+run the update in kalango". It opens kalango on your screen, which first asks you what the
+AI may do, and the conversation continues in kalango's chat (`t` to reply, `/done` to end
+it and go back to your agent). kalango isn't an AI itself: it shows the messages of
+whichever agent is connected and passes your replies back. While the AI drives, kalango
+shows a gold strip and gold borders; `m` takes back control at any time.
 
 ## Development
 
