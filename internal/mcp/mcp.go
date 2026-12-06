@@ -54,6 +54,10 @@ type (
 	runInput struct {
 		Action string `json:"action" jsonschema:"dry-run: asks zypper what an update would change. The only action available so far"`
 	}
+	lockInput struct {
+		Package string `json:"package" jsonschema:"exact package name, for example bitwarden"`
+		Unlock  bool   `json:"unlock,omitempty" jsonschema:"release a locked package instead of locking it"`
+	}
 	sayInput struct {
 		Text string `json:"text" jsonschema:"your message to the person, in plain words"`
 	}
@@ -88,6 +92,15 @@ func register(s *mcp.Server, socket string) {
 	add(s, socket, &mcp.Tool{Name: "kalango_close", Title: "Close the open page",
 		Description: "Close an open plan or report, back to the section. It can't close the person's password screen.",
 		Annotations: drives}, "close", func(noInput) any { return nil })
+	mcp.AddTool(s, &mcp.Tool{Name: "kalango_lock", Title: "Keep or release a package",
+		Description: "Lock a package so zypper never updates or removes it, for example one the update would remove; or release it with unlock. It needs the root password, which only the person can type in kalango. Then check kalango_state: its note says how it went, and locked lists the locks.",
+		Annotations: drives}, func(ctx context.Context, req *mcp.CallToolRequest, in lockInput) (*mcp.CallToolResult, any, error) {
+		method := "lock"
+		if in.Unlock {
+			method = "unlock"
+		}
+		return result(call(socket, method, map[string]string{"package": in.Package}))
+	})
 	add(s, socket, &mcp.Tool{Name: "kalango_say", Title: "Talk to the person",
 		Description: "Show a message to the person in kalango's chat. Then wait for their reply with kalango_listen.",
 		Annotations: drives}, "say", func(in sayInput) any { return in })
