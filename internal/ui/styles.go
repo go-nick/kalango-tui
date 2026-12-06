@@ -41,8 +41,6 @@ var (
 			BorderForeground(sunk).
 			Padding(0, 1)
 
-	focusedPaneStyle = paneStyle.BorderForeground(neon)
-
 	labelStyle   = lipgloss.NewStyle().Foreground(muted).Width(12)
 	valueStyle   = lipgloss.NewStyle().Foreground(text)
 	titleStyle   = lipgloss.NewStyle().Foreground(neon).Bold(true)

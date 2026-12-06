@@ -50,7 +50,7 @@ func dryRunReport(p *update.Preview, inv *inventory.Inventory, width int) string
 			risky = append(risky, errorStyle.Render("✗ removes "+c.Name),
 				helpStyle.PaddingLeft(2).Width(width).Render("kalango's own package. Tumbleweed may have just shipped a new KWin or Qt, and kalango hasn't rebuilt this for it yet: wait a few hours and run this again."))
 		} else {
-			risky = append(risky, updateStyle.Render("✗ removes "+c.Name))
+			risky = append(risky, updateStyle.Render("✗ removes "+c.Name)+helpStyle.Render(" · k to keep it"))
 		}
 	}
 	for _, c := range append(append([]update.Change{}, p.Upgrade...), p.Install...) {

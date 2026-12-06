@@ -74,3 +74,23 @@ func TestWatchReportsProgress(t *testing.T) {
 		t.Fatalf("got %+v", got)
 	}
 }
+
+func TestParseLocks(t *testing.T) {
+	xml := `<?xml version='1.0'?>
+<stream>
+<locks size="2">
+<lock number="1"><name>bitwarden</name><type>package</type><matches size="1"><match arch="x86_64" edition="2026.10.3-1" installed="true" name="bitwarden" repo="@System"/></matches></lock>
+<lock number="2"><name>kwin6</name></lock>
+</locks></stream>`
+	got, err := parseLocks([]byte(xml))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got["bitwarden"] || !got["kwin6"] || len(got) != 2 {
+		t.Fatalf("got %v", got)
+	}
+	empty, err := parseLocks([]byte(`<?xml version='1.0'?><stream><locks size="0"></locks></stream>`))
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("empty: %v %v", empty, err)
+	}
+}
