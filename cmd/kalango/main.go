@@ -32,12 +32,14 @@ func main() {
 
 func run(args []string) error {
 	if len(args) == 0 {
-		return app()
+		return app(false)
 	}
 	switch args[0] {
 	case "--help", "-h", "help":
 		fmt.Print(usage)
 		return nil
+	case "--ask-ai":
+		return app(true)
 	case "--version":
 		fmt.Println(version.String())
 		return nil
@@ -62,6 +64,7 @@ const usage = `kalango shows what's installed on a kalango machine and helps kee
   kalango inventory [--json]    print what's installed
   kalango dup --dry-run --json  print what an update would change (asks for the root password)
   kalango mcp                   let AI agents see and drive the open app (MCP over stdio)
+  kalango --ask-ai              open the app for an AI agent: first asks you what it may do
   kalango --version
 `
 
@@ -92,22 +95,35 @@ func inventoryCmd(asJSON bool) error {
 
 // app opens the interface, with the control socket agents use to see and drive it.
 // If the socket can't be opened, kalango still works, and says so in its header.
-func app() error {
+// askAI starts by asking the person what the AI that opened kalango may do.
+func app(askAI bool) error {
 	ln, err := control.Listen(control.Path())
 	status := ""
 	if err != nil {
 		status = "unavailable (" + err.Error() + ")"
 	}
-	p := tea.NewProgram(ui.New(status), tea.WithAltScreen(), tea.WithMouseCellMotion())
+	model := ui.New(status)
+	if askAI {
+		model = model.WithAIRequest()
+	}
+	p := tea.NewProgram(model, tea.WithAltScreen(), tea.WithMouseCellMotion())
 	if ln != nil {
 		defer ln.Close()
 		go control.Serve(ln, func(req control.Request) control.Response {
 			reply := make(chan control.Response, 1)
 			p.Send(ui.ControlMsg{Req: req, Reply: reply})
+			// Listening waits for the person to reply; the rest answer at once
+			wait := 10 * time.Second
+			if req.Method == "listen" {
+				wait = ui.ListenWait
+			}
 			select {
 			case r := <-reply:
 				return r
-			case <-time.After(10 * time.Second):
+			case <-time.After(wait):
+				if req.Method == "listen" {
+					return control.Response{ID: req.ID, Result: []byte(`{"status":"still waiting","messages":[]}`)}
+				}
 				return control.Response{ID: req.ID, Error: "kalango didn't answer in time"}
 			}
 		})
