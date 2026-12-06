@@ -457,12 +457,8 @@ func (m Model) handleControl(req control.Request) (Model, tea.Cmd, control.Respo
 		m.aiStarted = true
 		what := strings.Join(names, ", ")
 		m.record("AI", "asked to install "+what+": waiting for your enter")
-		cmd := m.askBatch(names)
-		if m.batch == nil { // nothing left to install: the agent hears it now, not as an event
-			m.chat.events = m.chat.events[:max(len(m.chat.events)-1, 0)]
-			return fail("nothing to install: %s are already installed or no repository has them", what)
-		}
-		mm, _, r := ok(map[string]string{"waiting": "install " + what, "next": "kalango lists them for the person; they're installed together, only when the person presses enter there, and sudo may ask for the root password. Wait for the event in kalango_listen, or poll kalango_state."})
+		cmd := m.askBatch(names, false)
+		mm, _, r := ok(map[string]string{"waiting": "install " + what, "next": "kalango refreshes the package lists first (sudo may ask the person for the root password), then lists the packages; they're installed together, only when the person presses enter there. Already installed or unknown packages are named. Wait for the event in kalango_listen, or poll kalango_state."})
 		return mm, cmd, r
 
 	case "lock", "unlock":
