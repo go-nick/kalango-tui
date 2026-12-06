@@ -336,3 +336,23 @@ func TestClicks(t *testing.T) {
 func samplePreview() *update.Preview {
 	return &update.Preview{Upgrade: []update.Change{{Name: "gh", Old: "2.102.0-1.1", New: "2.106.0-1.1"}}}
 }
+
+func TestChatShowsTheAIThinking(t *testing.T) {
+	m := fakeModel(t, aiWatch)
+	m, _ = ask(t, m, "say", map[string]string{"text": "Hi"})
+	m = typeAndSend(t, m, "check bitwarden")
+	if !strings.Contains(plain(m.chatView(100)), "waiting for the AI to read it") {
+		t.Fatalf("no sign the reply waits for the agent:\n%s", plain(m.chatView(100)))
+	}
+	msg, reply := listenMsg(1)
+	var mm tea.Model = m
+	mm, _ = mm.Update(msg)
+	<-reply
+	if v := plain(mm.(Model).chatView(100)); !strings.Contains(v, "the AI is thinking") || !mm.(Model).busy() {
+		t.Fatalf("no thinking sign after the agent took the reply:\n%s", v)
+	}
+	m, _ = ask(t, mm.(Model), "say", map[string]string{"text": "It's fine"})
+	if strings.Contains(plain(m.chatView(100)), "thinking") {
+		t.Fatal("still thinking after the AI answered")
+	}
+}

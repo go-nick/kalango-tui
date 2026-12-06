@@ -386,6 +386,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			m.listen(msg)
+			if m.chatPending() {
+				return m, m.spinner.Tick
+			}
 			return m, nil
 		}
 		mm, cmd, resp := m.handleControl(msg.Req)
@@ -401,7 +404,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case spinner.TickMsg:
-		if (m.inv == nil && m.err == nil) || m.refreshing || m.running != nil || (m.password != nil && m.passErr == "checking…") {
+		if (m.inv == nil && m.err == nil) || m.refreshing || m.running != nil || (m.password != nil && m.passErr == "checking…") || m.chatPending() {
 			var cmd tea.Cmd
 			m.spinner, cmd = m.spinner.Update(msg)
 			return m, cmd
@@ -610,7 +613,7 @@ const wordmark = "k a l a n g o"
 
 // busy is true while kalango is waiting on zypper or rpm.
 func (m Model) busy() bool {
-	if (m.inv == nil && m.err == nil) || m.refreshing || m.running != nil {
+	if (m.inv == nil && m.err == nil) || m.refreshing || m.running != nil || !m.chat.thinkingSince.IsZero() {
 		return true
 	}
 	if p, ok := m.selected(); ok && p.Installed {

@@ -39,7 +39,10 @@ type chat struct {
 	messages []chatMessage
 	unsent   []chatMessage // replies the agent hasn't collected yet
 	waiting  *listener
-	input    textinput.Model
+	// thinkingSince is when the agent collected the person's reply and hasn't
+	// answered yet: kalango shows it's working on it, so the wait never looks broken
+	thinkingSince time.Time
+	input         textinput.Model
 }
 
 func newChatInput() textinput.Model {
@@ -64,6 +67,7 @@ const (
 func (m *Model) say(text string) {
 	m.chat.messages = append(m.chat.messages, chatMessage{time.Now(), "AI", text})
 	m.chat.closed = false
+	m.chat.thinkingSince = time.Time{}
 	if !m.chat.visible {
 		m.chat.visible = true
 		m.resize()
@@ -109,6 +113,7 @@ func (m *Model) answerListener() {
 		l.reply <- listenAnswer(l.id, "closed", nil)
 	case len(m.chat.unsent) > 0:
 		l.reply <- listenAnswer(l.id, "replied", m.chat.unsent)
+		m.chat.thinkingSince = time.Now()
 		m.chat.unsent = nil
 	default:
 		return
@@ -135,6 +140,7 @@ func (m *Model) listen(msg ControlMsg) bool {
 		msg.Reply <- listenAnswer(msg.Req.ID, "closed", nil)
 	case len(m.chat.unsent) > 0:
 		msg.Reply <- listenAnswer(msg.Req.ID, "replied", m.chat.unsent)
+		m.chat.thinkingSince = time.Now()
 		m.chat.unsent = nil
 	default:
 		m.chat.waiting = &listener{msg.Req.ID, msg.Reply, time.Now().Add(listenWindow)}
@@ -152,7 +158,8 @@ func (m Model) chatKey(msg tea.KeyMsg) (Model, tea.Cmd) {
 		return m, nil
 	case "enter":
 		m.submit()
-		return m, nil
+		// Keep the "sent" and "thinking" spinner turning
+		return m, m.spinner.Tick
 	}
 	var cmd tea.Cmd
 	m.chat.input, cmd = m.chat.input.Update(msg)
@@ -200,6 +207,12 @@ func (m Model) chatView(width int) string {
 	switch {
 	case m.chat.closed:
 		status = helpStyle.Render("chat ended · t to reply again")
+	case !m.chat.thinkingSince.IsZero():
+		// The agent has the reply and is working on its answer
+		status = updateStyle.Render(m.spinner.View()+" the AI is thinking") + helpStyle.Render(" · "+time.Since(m.chat.thinkingSince).Truncate(time.Second).String())
+	case len(m.chat.unsent) > 0:
+		// Sent, but the agent hasn't picked it up yet
+		status = helpStyle.Render(m.spinner.View() + " sent · waiting for the AI to read it")
 	case m.chat.waiting != nil && time.Now().Before(m.chat.waiting.until):
 		status = helpStyle.Render("the AI is waiting for your reply")
 	}
@@ -212,4 +225,9 @@ func (m Model) chatView(width int) string {
 		content += "  " + status
 	}
 	return paneStyle.BorderForeground(m.paneBorder(m.chat.focused)).Width(width).Height(chatHeight - 2).MaxHeight(chatHeight).Render(content)
+}
+
+// chatPending is true while a reply waits for the agent, or the agent thinks.
+func (m Model) chatPending() bool {
+	return !m.chat.thinkingSince.IsZero() || len(m.chat.unsent) > 0
 }
