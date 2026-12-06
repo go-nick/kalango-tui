@@ -692,3 +692,14 @@ func TestSearchSaysHowOldTheListsAre(t *testing.T) {
 		t.Fatalf("screen:\n%s", v)
 	}
 }
+
+func TestOneRefreshKey(t *testing.T) {
+	m := fakeModel(t, aiOff)
+	var mm tea.Model = m
+	if mm, _ = mm.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("r")}); mm.(Model).refreshing {
+		t.Fatal("r still refreshes")
+	}
+	if mm, _ = mm.Update(tea.KeyMsg{Type: tea.KeyCtrlR}); !mm.(Model).refreshing {
+		t.Fatal("ctrl+r doesn't refresh the main screen")
+	}
+}

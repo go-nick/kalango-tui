@@ -199,7 +199,7 @@ var keys = struct {
 	left:    key.NewBinding(key.WithKeys("left")),
 	right:   key.NewBinding(key.WithKeys("right")),
 	all:     key.NewBinding(key.WithKeys("a")),
-	refresh: key.NewBinding(key.WithKeys("r")),
+	refresh: key.NewBinding(key.WithKeys("ctrl+r")),
 	waves:   key.NewBinding(key.WithKeys("w")),
 	back:    key.NewBinding(key.WithKeys("esc", "enter")),
 	quit:    key.NewBinding(key.WithKeys("q", "ctrl+c")),
@@ -1148,7 +1148,7 @@ func (m Model) footer() string {
 		if len(sections[m.section].cats) > 0 {
 			parts = append(parts, k("↑↓", "move"), k("/", "filter"), k("a", "all packages"))
 		}
-		parts = append(parts, k("t", "chat"), k("m", "AI: "+m.ai.String()), k("r", "refresh"), k("w", "waves: "+m.water.mode.String()), k("q", "quit"))
+		parts = append(parts, k("t", "chat"), k("m", "AI: "+m.ai.String()), k("ctrl+r", "refresh"), k("w", "waves: "+m.water.mode.String()), k("q", "quit"))
 	}
 	// Narrow terminal: drop the least needed hints, keep quit
 	line := strings.Join(parts, helpStyle.Render("  ·  "))
