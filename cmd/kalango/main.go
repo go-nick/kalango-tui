@@ -15,6 +15,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/go-nick/kalango-tui/internal/control"
 	"github.com/go-nick/kalango-tui/internal/inventory"
 	"github.com/go-nick/kalango-tui/internal/ui"
 	"github.com/go-nick/kalango-tui/internal/version"
@@ -29,8 +30,7 @@ func main() {
 
 func run(args []string) error {
 	if len(args) == 0 {
-		_, err := tea.NewProgram(ui.New(), tea.WithAltScreen(), tea.WithMouseCellMotion()).Run()
-		return err
+		return app()
 	}
 	switch args[0] {
 	case "--help", "-h", "help":
@@ -83,4 +83,30 @@ func inventoryCmd(asJSON bool) error {
 		}
 	}
 	return nil
+}
+
+// app opens the interface, with the control socket agents use to see and drive it.
+// If the socket can't be opened, kalango still works, and says so in its header.
+func app() error {
+	ln, err := control.Listen(control.Path())
+	status := ""
+	if err != nil {
+		status = "unavailable (" + err.Error() + ")"
+	}
+	p := tea.NewProgram(ui.New(status), tea.WithAltScreen(), tea.WithMouseCellMotion())
+	if ln != nil {
+		defer ln.Close()
+		go control.Serve(ln, func(req control.Request) control.Response {
+			reply := make(chan control.Response, 1)
+			p.Send(ui.ControlMsg{Req: req, Reply: reply})
+			select {
+			case r := <-reply:
+				return r
+			case <-time.After(10 * time.Second):
+				return control.Response{ID: req.ID, Error: "kalango didn't answer in time"}
+			}
+		})
+	}
+	_, err = p.Run()
+	return err
 }
