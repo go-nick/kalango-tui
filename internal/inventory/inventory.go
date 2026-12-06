@@ -75,6 +75,7 @@ type Package struct {
 	Reason        string    `json:"reason"`        // why it is in its category
 	UserInstalled bool      `json:"userInstalled"` // requested explicitly, not pulled in as a dependency
 	App           bool      `json:"app"`           // worth listing by default
+	Locked        bool      `json:"locked"`        // zypper keeps it as it is: no updates, no removal
 }
 
 // Inventory is everything installed, sorted by name.
