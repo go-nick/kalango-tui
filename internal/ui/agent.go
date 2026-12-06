@@ -318,9 +318,10 @@ func (m Model) handleControl(req control.Request) (Model, tea.Cmd, control.Respo
 			return fail("there's no dry-run report yet; run the dry-run action first")
 		}
 		return ok(struct {
-			At      time.Time       `json:"at"`
-			Preview *update.Preview `json:"preview"`
-		}{m.lastPreviewAt, m.lastPreview})
+			At       time.Time        `json:"at"`
+			WatchOut []update.Finding `json:"watchOut"`
+			Preview  *update.Preview  `json:"preview"`
+		}{m.lastPreviewAt, nonNil(update.Review(m.lastPreview, m.inv)), m.lastPreview})
 
 	case "open":
 		for i, s := range sections {
@@ -466,4 +467,11 @@ func (m *Model) closeScreens() {
 	if l := m.currentList(); l != nil && l.FilterState() != list.Unfiltered {
 		l.ResetFilter()
 	}
+}
+
+func nonNil(f []update.Finding) []update.Finding {
+	if f == nil {
+		return []update.Finding{}
+	}
+	return f
 }

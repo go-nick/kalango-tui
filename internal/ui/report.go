@@ -43,27 +43,42 @@ func dryRunReport(p *update.Preview, inv *inventory.Inventory, width int) string
 	}
 	add(valueStyle.Render(summary), "")
 
-	// Risky first
-	var risky []string
-	for _, c := range p.Remove {
-		if category[c.Name] == inventory.Core {
-			risky = append(risky, errorStyle.Render("✗ removes "+c.Name),
-				helpStyle.PaddingLeft(2).Width(width).Render("kalango's own package. Tumbleweed may have just shipped a new KWin or Qt, and kalango hasn't rebuilt this for it yet: wait a few hours and run this again."))
-		} else {
-			risky = append(risky, updateStyle.Render("✗ removes "+c.Name)+helpStyle.Render(" · k to keep it"))
+	// What to look at first: the same judgement agents get
+	findings := update.Review(p, inv)
+	var replaced, dropped int
+	var notes []string
+	for _, f := range findings {
+		what := f.Risk
+		if f.Package != "" {
+			what = f.Package + " · " + f.Risk
+		}
+		switch f.Level {
+		case update.Expected:
+			if f.Risk == "dropped by openSUSE" {
+				dropped++
+			} else {
+				replaced++
+			}
+			continue
+		case update.Warn:
+			notes = append(notes, errorStyle.Render("✗ "+what))
+		default:
+			notes = append(notes, updateStyle.Render("• "+what))
+		}
+		notes = append(notes, helpStyle.PaddingLeft(2).Width(width).Render(f.Why))
+		if f.Suggest != "" {
+			notes = append(notes, keyStyle.PaddingLeft(2).Width(width).Render("→ "+f.Suggest))
 		}
 	}
-	for _, c := range append(append([]update.Change{}, p.Upgrade...), p.Install...) {
-		if c.Name == "kernel-default" {
-			risky = append(risky, updateStyle.Render("↻ new kernel "+c.New)+helpStyle.Render(" · used after the next restart"))
-		}
+	if replaced > 0 {
+		notes = append(notes, okStyle.Render(fmt.Sprintf("✓ %s replaced by newer versions", plural(replaced, "package")))+helpStyle.Render(" · expected, nothing to do"))
 	}
-	for _, c := range p.Downgrade {
-		risky = append(risky, updateStyle.Render("↓ downgrades "+c.Name+" "+c.Old+" → "+c.New))
+	if dropped > 0 {
+		notes = append(notes, okStyle.Render(fmt.Sprintf("✓ %d %s openSUSE dropped, that nothing else needs", dropped, map[bool]string{true: "dependency", false: "dependencies"}[dropped == 1]))+helpStyle.Render(" · expected, nothing to do"))
 	}
-	if len(risky) > 0 {
+	if len(notes) > 0 {
 		add(titleStyle.Render("Watch out"))
-		add(risky...)
+		add(notes...)
 		add("")
 	}
 
