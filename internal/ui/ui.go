@@ -121,7 +121,8 @@ type Model struct {
 	installConfirmed bool            // the person pressed enter on the package to install
 	packages         []update.Found  // every package the repositories offer, read once for the search
 	packagesLoading  bool
-	consent          bool // an agent opened kalango and the person hasn't answered yet
+	batch            *batch // packages an agent asks to install, waiting for the person
+	consent          bool   // an agent opened kalango and the person hasn't answered yet
 	all              bool
 	width            int
 	height           int
@@ -403,8 +404,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if r.dup {
 			return m.Update(dupDoneMsg{result: msg.event.Result, err: msg.event.Err, log: r.log})
 		}
-		if r.install != "" {
-			return m.Update(installDoneMsg{name: r.install, result: msg.event.Result, err: msg.event.Err, log: r.log})
+		if len(r.install) > 0 {
+			return m.Update(installDoneMsg{names: r.install, result: msg.event.Result, err: msg.event.Err, log: r.log})
 		}
 		return m.Update(dryRunMsg{preview: msg.event.Preview, err: msg.event.Err})
 
@@ -412,6 +413,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.packagesLoading = false
 		if msg.err == nil {
 			m.packages = msg.all
+		}
+		if m.batch != nil && !m.batch.ready {
+			if msg.err != nil {
+				m.batch, m.aiStarted = nil, false
+				m.notify("couldn't read the package list: "+msg.err.Error(), "tell the person")
+				return m, nil
+			}
+			m.checkBatch()
 		}
 		if f := m.finder; f != nil {
 			if msg.err != nil {
@@ -452,11 +461,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		var what string
 		switch {
 		case msg.err != nil:
-			what = "couldn't start installing " + msg.name + ": " + msg.err.Error()
+			what = "couldn't start installing " + strings.Join(msg.names, ", ") + ": " + msg.err.Error()
 		case msg.result.OK:
-			what = "installed " + msg.name
+			what = "installed " + strings.Join(msg.names, ", ")
 		default:
-			what = msg.name + " isn't installed: " + msg.result.Note
+			what = "didn't install " + strings.Join(msg.names, ", ") + ": " + msg.result.Note
 		}
 		m.record(who, what)
 		m.notify(what, "tell the person how it went, in plain words")
@@ -642,6 +651,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.running.cancel()
 			}
 			return m, nil
+		}
+		// Packages an agent asks to install: one enter for all
+		if m.batch != nil {
+			if msg.String() == "ctrl+c" {
+				return m, tea.Quit
+			}
+			return m.batchKey(msg)
 		}
 		// Searching for a package to install
 		if m.finder != nil {
@@ -1043,6 +1059,8 @@ func (m Model) page() string {
 		content = m.runningView(width)
 	case m.password != nil:
 		content = m.passwordView(width)
+	case m.batch != nil:
+		content = m.batchView(width)
 	case m.finder != nil:
 		content = m.finderView(width, height)
 	case m.picker != nil:
@@ -1094,6 +1112,8 @@ func (m Model) footer() string {
 		parts = []string{k("esc", "cancel")}
 	} else if m.password != nil {
 		parts = []string{k("enter", "check the password"), k("esc", "cancel")}
+	} else if m.batch != nil {
+		parts = []string{k("enter", "install"), k("esc", "say no")}
 	} else if f := m.finder; f != nil && f.picked != nil {
 		parts = []string{k("enter", "install"), k("esc", "back to the results")}
 	} else if f != nil {
@@ -1237,7 +1257,7 @@ type dryRunEventMsg struct{ event update.Event }
 
 // running is a live action in progress: what zypper is doing right now.
 type running struct {
-	install string // the package being installed
+	install []string // the packages being installed
 	label   string
 	dup     bool   // the real update: can't be cancelled
 	log     string // where the real update's output is kept

@@ -582,42 +582,62 @@ func TestInstallFromSearch(t *testing.T) {
 		t.Fatalf("package:\n%s", v)
 	}
 	mm, cmd := mm.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	if m = mm.(Model); m.pending == nil || m.pending.install != "krohnkite" || !m.installConfirmed || cmd == nil {
+	if m = mm.(Model); m.pending == nil || strings.Join(m.pending.install, ",") != "krohnkite" || !m.installConfirmed || cmd == nil {
 		t.Fatalf("enter didn't start installing: %+v", m.pending)
 	}
 	if mm, _ = mm.Update(sudoCheckedMsg{needsPassword: true}); !strings.Contains(plain(mm.(Model).screen()), "Install krohnkite") {
 		t.Fatal("the password screen doesn't say what it's for")
 	}
 	// Done: the report names what came along
-	mm, _ = mm.Update(installDoneMsg{name: "krohnkite", log: "/tmp/x", result: &update.Result{OK: true, Changes: &update.Preview{Install: []update.Change{{Name: "krohnkite"}, {Name: "p7zip"}}}}})
+	mm, _ = mm.Update(installDoneMsg{names: []string{"krohnkite"}, log: "/tmp/x", result: &update.Result{OK: true, Changes: &update.Preview{Install: []update.Change{{Name: "krohnkite"}, {Name: "p7zip"}}}}})
 	v := plain(mm.(Model).reportText)
 	if !strings.Contains(v, "✓ krohnkite is installed") || !strings.Contains(v, "Also installed") || !strings.Contains(v, "p7zip") {
 		t.Fatalf("report:\n%s", v)
 	}
 }
 
-func TestAIInstallWaitsForTheEnter(t *testing.T) {
+func TestAIInstallsSeveralWithOneEnter(t *testing.T) {
 	m := fakeModel(t, aiWatch)
-	if _, r := ask(t, m, "install", map[string]string{"package": "krohnkite"}); !strings.Contains(r.Error, "not drive") {
+	if _, r := ask(t, m, "install", map[string][]string{"packages": {"krohnkite"}}); !strings.Contains(r.Error, "not drive") {
 		t.Fatalf("watch mode installed: %+v", r)
 	}
 	m.ai = aiDrive
-	m, r := ask(t, m, "install", map[string]string{"package": "krohnkite"})
-	if r.Error != "" || m.finder == nil || m.finder.autoPick != "krohnkite" {
+	m.packages = []update.Found{{Name: "jetbrains-mono-fonts", Summary: "Typeface for developers"}, {Name: "fira-code-fonts"}, {Name: "hack-fonts", Installed: true}}
+	// Nothing left to install: the agent hears it at once, nothing waits
+	if _, r := ask(t, m, "install", map[string][]string{"packages": {"hack-fonts", "nope"}}); !strings.Contains(r.Error, "nothing to install") {
+		t.Fatalf("all skipped: %+v", r)
+	}
+	m, r := ask(t, m, "install", map[string][]string{"packages": {"jetbrains-mono-fonts", "fira-code-fonts", "hack-fonts", "nope"}})
+	if r.Error != "" || m.batch == nil || len(m.batch.install) != 2 {
+		t.Fatalf("install: %+v, batch %+v", r, m.batch)
+	}
+	v := plain(m.screen())
+	for _, want := range []string{"Install 2 packages", "jetbrains-mono-fonts  Typeface for developers", "already installed, skipped: hack-fonts", "no repository has these, skipped: nope", "enter to install all 2"} {
+		if !strings.Contains(v, want) {
+			t.Fatalf("screen misses %q:\n%s", want, v)
+		}
+	}
+	// A stray sudo answer can't install them; the person's one enter does, all together
+	var mm tea.Model = m
+	if mm, _ = mm.Update(sudoCheckedMsg{needsPassword: false}); mm.(Model).running != nil {
+		t.Fatal("installed without the person's enter")
+	}
+	mm, _ = mm.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if m = mm.(Model); m.pending == nil || strings.Join(m.pending.install, ",") != "jetbrains-mono-fonts,fira-code-fonts" || !m.installConfirmed {
+		t.Fatalf("enter: %+v", m.pending)
+	}
+}
+
+func TestAIInstallWaitsForThePackageList(t *testing.T) {
+	m := fakeModel(t, aiDrive)
+	m, r := ask(t, m, "install", map[string][]string{"packages": {"krohnkite"}})
+	if r.Error != "" || m.batch == nil || m.batch.ready || !m.packagesLoading {
 		t.Fatalf("install: %+v", r)
 	}
 	var mm tea.Model = m
-	mm, _ = mm.Update(packagesMsg{all: []update.Found{{Name: "krohnkite"}}})
-	mm, _ = mm.Update(offersMsg{name: "krohnkite", offers: []update.Offer{{Version: "1", Repo: "OSS"}}})
-	m = mm.(Model)
-	if m.finder.picked == nil || m.pending != nil {
-		t.Fatal("the AI's install didn't stop at the package")
-	}
-	if !strings.Contains(plain(m.screen()), "The AI asks to install this") {
-		t.Fatalf("screen:\n%s", plain(m.screen()))
-	}
-	// A stray sudo answer can't install it
-	if mm, _ = mm.Update(sudoCheckedMsg{needsPassword: false}); mm.(Model).running != nil {
-		t.Fatal("installed without the person's enter")
+	mm, _ = mm.Update(packagesMsg{all: []update.Found{{Name: "krohnkite", Installed: true}}})
+	// Already installed: closed, and a listening agent is told
+	if m = mm.(Model); m.batch != nil || len(m.chat.events) == 0 || !strings.Contains(m.chat.events[len(m.chat.events)-1].What, "already installed: krohnkite") {
+		t.Fatalf("batch %+v, events %+v", m.batch, m.chat.events)
 	}
 }

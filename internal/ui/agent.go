@@ -199,6 +199,10 @@ func (m Model) state() State {
 	case m.password != nil:
 		s.Screen = "password"
 		s.WaitingFor = "the person at the computer to type the root password in kalango. Agents can't do this"
+	case m.batch != nil:
+		s.Screen = "install"
+		s.Plan = strings.Join(m.batch.names, ", ")
+		s.WaitingFor = "the person to press enter to install them"
 	case m.finder != nil && m.finder.picked != nil:
 		s.Screen = "install"
 		s.Plan = m.finder.picked.Name
@@ -271,13 +275,14 @@ func (m Model) handleControl(req control.Request) (Model, tea.Cmd, control.Respo
 	}
 
 	var params struct {
-		Category string `json:"category"`
-		All      bool   `json:"all"`
-		Section  string `json:"section"`
-		Tab      string `json:"tab"`
-		Package  string `json:"package"`
-		Action   string `json:"action"`
-		Upgrades bool   `json:"upgrades"`
+		Category string   `json:"category"`
+		All      bool     `json:"all"`
+		Section  string   `json:"section"`
+		Tab      string   `json:"tab"`
+		Package  string   `json:"package"`
+		Action   string   `json:"action"`
+		Upgrades bool     `json:"upgrades"`
+		Packages []string `json:"packages"`
 	}
 	if len(req.Params) > 0 {
 		if err := json.Unmarshal(req.Params, &params); err != nil {
@@ -437,25 +442,25 @@ func (m Model) handleControl(req control.Request) (Model, tea.Cmd, control.Respo
 		return mm, cmd, r
 
 	case "install":
-		if params.Package == "" {
-			return fail("install needs a package name")
+		names := params.Packages
+		if params.Package != "" {
+			names = append([]string{params.Package}, names...)
+		}
+		if len(names) == 0 {
+			return fail("install needs package names")
 		}
 		if m.running != nil || m.password != nil || m.pending != nil {
 			return fail("kalango is busy with another action; check state")
 		}
-		cmd := m.openFinder(params.Package)
-		m.finder.autoPick = params.Package
-		if m.packages != nil { // the list is already here: open the package now
-			for _, r := range m.finder.results {
-				if r.Name == params.Package {
-					m.finder.autoPick = ""
-					cmd = m.pick(r)
-				}
-			}
-		}
 		m.aiStarted = true
-		m.record("AI", "asked to install "+params.Package+": waiting for your enter")
-		mm, _, r := ok(map[string]string{"waiting": "install " + params.Package, "next": "kalango shows the person the package; it's installed only when they press enter there, and may ask for the root password. Wait for the event in kalango_listen, or poll kalango_state."})
+		what := strings.Join(names, ", ")
+		m.record("AI", "asked to install "+what+": waiting for your enter")
+		cmd := m.askBatch(names)
+		if m.batch == nil { // nothing left to install: the agent hears it now, not as an event
+			m.chat.events = m.chat.events[:max(len(m.chat.events)-1, 0)]
+			return fail("nothing to install: %s are already installed or no repository has them", what)
+		}
+		mm, _, r := ok(map[string]string{"waiting": "install " + what, "next": "kalango lists them for the person; they're installed together, only when the person presses enter there, and sudo may ask for the root password. Wait for the event in kalango_listen, or poll kalango_state."})
 		return mm, cmd, r
 
 	case "lock", "unlock":
@@ -512,7 +517,7 @@ func (m Model) chatAllowed() string {
 
 // closeScreens closes a plan or report, back to the section.
 func (m *Model) closeScreens() {
-	m.plan, m.report, m.reportErr, m.finder = nil, nil, "", nil
+	m.plan, m.report, m.reportErr, m.finder, m.batch = nil, nil, "", nil, nil
 	if l := m.currentList(); l != nil && l.FilterState() != list.Unfiltered {
 		l.ResetFilter()
 	}
