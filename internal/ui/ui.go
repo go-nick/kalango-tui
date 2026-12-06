@@ -12,10 +12,13 @@ import (
 	"github.com/charmbracelet/bubbles/key"
 	"github.com/charmbracelet/bubbles/list"
 	"github.com/charmbracelet/bubbles/spinner"
+	"github.com/charmbracelet/bubbles/textinput"
+	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/go-nick/kalango-tui/internal/inventory"
+	"github.com/go-nick/kalango-tui/internal/update"
 )
 
 // item adapts a package to the list.
@@ -83,10 +86,15 @@ type Model struct {
 	inv        *inventory.Inventory
 	err        error
 	spinner    spinner.Model
-	lists      []list.Model // one per category, indexed by inventory.Category
-	section    int          // which section of the sidebar is open
-	sub        int          // which category within System
-	plan       *action      // a button's "what will happen" page, when open
+	lists      []list.Model     // one per category, indexed by inventory.Category
+	section    int              // which section of the sidebar is open
+	sub        int              // which category within System
+	plan       *action          // a button's "what will happen" page, when open
+	report     *viewport.Model  // a finished action's report, scrollable, when open
+	reportErr  string           // why an action couldn't finish
+	password   *textinput.Model // asking for the root password, when open
+	passErr    string           // why the last password didn't work
+	running    *running         // a live action in progress
 	all        bool
 	width      int
 	height     int
@@ -134,11 +142,11 @@ type section struct {
 }
 
 var sections = []section{
-	{name: "Overview", acts: []action{checkRelease, checkHealth, preview, update, install, remove, goBack}},
+	{name: "Overview", acts: []action{checkRelease, checkHealth, preview, updateAll, install, remove, goBack}},
 	{name: "kalango", about: "What kalango builds and ships. kalango tests these together before each release.",
 		cats: []inventory.Category{inventory.Core}, acts: []action{checkRelease, checkHealth}},
 	{name: "System", about: "What openSUSE installed: the desktop, the boot chain and the system tools.",
-		cats: []inventory.Category{inventory.Base, inventory.Boot, inventory.System}, acts: []action{preview, update}},
+		cats: []inventory.Category{inventory.Base, inventory.Boot, inventory.System}, acts: []action{preview, updateAll}},
 	{name: "Your apps", about: "What you installed on top. kalango doesn't test these, and never blocks them.",
 		cats: []inventory.Category{inventory.Extras}, acts: []action{install, remove}},
 	{name: "History", about: "Every update kalango ran, with the snapshots to go back to.",
@@ -277,6 +285,61 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case sudoCheckedMsg:
+		if !msg.needsPassword {
+			return m, m.startDryRun("")
+		}
+		in := textinput.New()
+		in.EchoMode = textinput.EchoPassword
+		in.EchoCharacter = '•'
+		in.Prompt = "› "
+		in.PromptStyle = keyStyle
+		in.Cursor.Style = lipgloss.NewStyle().Foreground(neon)
+		in.Width = 30
+		in.Focus()
+		m.password, m.passErr = &in, ""
+		return m, textinput.Blink
+
+	case passwordCheckedMsg:
+		if msg.err != nil {
+			if errors.Is(msg.err, update.ErrWrongPassword) {
+				m.passErr = "That's not the root password. Try again."
+			} else {
+				m.passErr = msg.err.Error()
+			}
+			if m.password != nil {
+				m.password.SetValue("")
+				m.password.Focus()
+			}
+			return m, nil
+		}
+		return m, m.startDryRun(msg.password)
+
+	case dryRunEventMsg:
+		if m.running == nil {
+			return m, nil
+		}
+		if !msg.event.Done {
+			m.running.step, m.running.percent = msg.event.Step, msg.event.Percent
+			return m, nextEvent(m.running.events)
+		}
+		m.running.cancel()
+		m.running = nil
+		return m.Update(dryRunMsg{preview: msg.event.Preview, err: msg.event.Err})
+
+	case dryRunMsg:
+		m.plan = nil
+		width, height := m.body()
+		vp := viewport.New(width, height)
+		if msg.err != nil {
+			m.reportErr = msg.err.Error()
+			vp.SetContent(errorStyle.Render("DUP --dry-run didn't finish") + "\n\n" + valueStyle.Width(width).Render(m.reportErr) + "\n\n" + helpStyle.Render("esc to go back"))
+		} else {
+			vp.SetContent(dryRunReport(msg.preview, m.inv, width))
+		}
+		m.report = &vp
+		return m, nil
+
 	case waterTickMsg:
 		m.water.step(m.busy())
 		return m, waterTick()
@@ -286,7 +349,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case spinner.TickMsg:
-		if (m.inv == nil && m.err == nil) || m.refreshing {
+		if (m.inv == nil && m.err == nil) || m.refreshing || m.running != nil || (m.password != nil && m.passErr == "checking…") {
 			var cmd tea.Cmd
 			m.spinner, cmd = m.spinner.Update(msg)
 			return m, cmd
@@ -311,8 +374,49 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		// A button's plan is open: only going back or quitting
+		// Typing the root password
+		if m.password != nil {
+			switch msg.String() {
+			case "esc":
+				m.password, m.passErr = nil, ""
+				return m, nil
+			case "enter":
+				if m.password.Value() == "" {
+					return m, nil
+				}
+				m.passErr = "checking…"
+				m.password.Blur()
+				return m, tea.Batch(checkPassword(m.password.Value()), m.spinner.Tick)
+			}
+			var cmd tea.Cmd
+			*m.password, cmd = m.password.Update(msg)
+			return m, cmd
+		}
+		// zypper is working: only cancelling
+		if m.running != nil {
+			if msg.String() == "esc" {
+				m.running.cancel()
+			}
+			return m, nil
+		}
+		// A report is open: scroll it, or close it
+		if m.report != nil {
+			switch {
+			case msg.String() == "esc":
+				m.report, m.reportErr = nil, ""
+			case key.Matches(msg, keys.quit):
+				return m, tea.Quit
+			default:
+				var cmd tea.Cmd
+				*m.report, cmd = m.report.Update(msg)
+				return m, cmd
+			}
+			return m, nil
+		}
 		if m.plan != nil {
 			switch {
+			case msg.String() == "enter" && m.plan.live:
+				return m, m.run(*m.plan)
 			case key.Matches(msg, keys.back):
 				m.plan = nil
 			case key.Matches(msg, keys.quit):
@@ -402,7 +506,7 @@ const wordmark = "k a l a n g o"
 
 // busy is true while kalango is waiting on zypper or rpm.
 func (m Model) busy() bool {
-	if (m.inv == nil && m.err == nil) || m.refreshing {
+	if (m.inv == nil && m.err == nil) || m.refreshing || m.running != nil {
 		return true
 	}
 	if p, ok := m.selected(); ok && p.Installed {
@@ -479,7 +583,7 @@ func (m Model) overview(width int) string {
 		{"kalango", m.coreState(),
 			[]action{checkRelease, checkHealth}},
 		{"System", fmt.Sprintf("%s waiting · last changed %s", plural(m.inv.Updates(sys...), "update"), ago(m.inv.LastChanged(sys...))),
-			[]action{preview, update}},
+			[]action{preview, updateAll}},
 		{"Your apps", fmt.Sprintf("%d installed by you · %s waiting", len(m.inv.In(inventory.Extras, false)), plural(m.inv.Updates(inventory.Extras), "update")),
 			[]action{install, remove}},
 		{"History", "no updates through kalango yet",
@@ -515,9 +619,7 @@ func (m Model) planView(a action, width int) string {
 		labelStyle.Width(width).Render("How to undo it"),
 		valueStyle.Width(width).Render(a.undo),
 		"",
-		reasonStyle.Width(width).Render("Not available yet: this is how it will work. This version doesn't run it."),
-		"",
-		helpStyle.Render("esc to go back"),
+		m.planFooter(a, width),
 	}, "\n")
 }
 
@@ -587,6 +689,12 @@ func (m Model) page() string {
 	s := sections[m.section]
 	var content string
 	switch {
+	case m.running != nil:
+		content = m.runningView(width)
+	case m.password != nil:
+		content = m.passwordView(width)
+	case m.report != nil:
+		content = m.report.View()
 	case m.plan != nil:
 		content = m.planView(*m.plan, width)
 	case s.name == "Overview":
@@ -619,7 +727,15 @@ func (m Model) page() string {
 func (m Model) footer() string {
 	k := func(keys, what string) string { return keyStyle.Render(keys) + " " + helpStyle.Render(what) }
 	var parts []string
-	if m.plan != nil {
+	if m.running != nil {
+		parts = []string{k("esc", "cancel")}
+	} else if m.password != nil {
+		parts = []string{k("enter", "check the password"), k("esc", "cancel")}
+	} else if m.report != nil {
+		parts = []string{k("↑↓ pgup pgdn", "scroll"), k("esc", "close"), k("q", "quit")}
+	} else if m.plan != nil && m.plan.live {
+		parts = []string{k("enter", "run it"), k("esc", "go back"), k("q", "quit")}
+	} else if m.plan != nil {
 		parts = []string{k("esc", "go back"), k("q", "quit")}
 	} else {
 		parts = []string{k("1–"+fmt.Sprint(len(sections))+" or tab", "sections"), k("letters", "run a button")}
@@ -705,4 +821,122 @@ func plural(n int, word string) string {
 		return "1 " + word
 	}
 	return fmt.Sprintf("%d %ss", n, word)
+}
+
+func (m Model) planFooter(a action, width int) string {
+	if a.live {
+		return keyStyle.Render("enter") + valueStyle.Render(" to run it") + helpStyle.Render("    esc to go back")
+	}
+	return reasonStyle.Width(width).Render("Not available yet: this is how it will work. This version doesn't run it.") + "\n\n" + helpStyle.Render("esc to go back")
+}
+
+type dryRunMsg struct {
+	preview *update.Preview
+	err     error
+}
+
+// sudoCheckedMsg says whether sudo needs the password before the dry run.
+type sudoCheckedMsg struct{ needsPassword bool }
+
+// passwordCheckedMsg is sudo's verdict on the password typed into kalango.
+type passwordCheckedMsg struct {
+	password string
+	err      error
+}
+
+// dryRunEventMsg is one step zypper reports while it works.
+type dryRunEventMsg struct{ event update.Event }
+
+// running is a live action in progress: what zypper is doing right now.
+type running struct {
+	step    string
+	percent int
+	started time.Time
+	events  <-chan update.Event
+	cancel  context.CancelFunc
+}
+
+// run starts a live action. kalango first checks whether sudo needs the password,
+// so it asks only when it has to, in its own screen.
+func (m Model) run(a action) tea.Cmd {
+	if a.key != preview.key {
+		return nil
+	}
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		return sudoCheckedMsg{update.NeedsPassword(ctx)}
+	}
+}
+
+func checkPassword(password string) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		return passwordCheckedMsg{password, update.CheckPassword(ctx, password)}
+	}
+}
+
+// startDryRun runs zypper in the background and listens for its steps.
+func (m *Model) startDryRun(password string) tea.Cmd {
+	ctx, cancel := context.WithCancel(context.Background())
+	events := update.DryRun(ctx, password)
+	m.running = &running{step: "Starting zypper", percent: -1, started: time.Now(), events: events, cancel: cancel}
+	m.plan, m.password = nil, nil
+	return tea.Batch(nextEvent(events), m.spinner.Tick)
+}
+
+func nextEvent(events <-chan update.Event) tea.Cmd {
+	return func() tea.Msg {
+		e, ok := <-events
+		if !ok {
+			return dryRunEventMsg{update.Event{Done: true, Err: fmt.Errorf("zypper stopped without an answer")}}
+		}
+		return dryRunEventMsg{e}
+	}
+}
+
+// passwordView asks for the root password inside kalango.
+func (m Model) passwordView(width int) string {
+	lines := []string{
+		titleStyle.Render("DUP --dry-run"),
+		subtitleStyle.Width(width).Render("What would change: asks zypper what an update would do. Installs nothing."),
+		"",
+		valueStyle.Width(width).Render("zypper only answers as root, even for a dry run. openSUSE asks for the root password, not yours."),
+		helpStyle.Width(width).Render("kalango hands it to sudo once, and doesn't keep or write it anywhere."),
+		"",
+		labelStyle.Width(width).Render("Root password"),
+		m.password.View(),
+	}
+	switch {
+	case m.passErr == "checking…":
+		lines = append(lines, "", keyStyle.Render(m.spinner.View())+helpStyle.Render(" checking with sudo…"))
+	case m.passErr != "":
+		lines = append(lines, "", errorStyle.Render(m.passErr))
+	}
+	return strings.Join(lines, "\n")
+}
+
+// runningView shows what zypper is doing, so waiting never looks like hanging.
+func (m Model) runningView(width int) string {
+	r := m.running
+	step := valueStyle.Render(r.step)
+	if r.percent >= 0 {
+		bar := progressBar(r.percent, min(30, width-10))
+		step += "\n" + bar + helpStyle.Render(fmt.Sprintf(" %d%%", r.percent))
+	}
+	return strings.Join([]string{
+		titleStyle.Render("DUP --dry-run"),
+		subtitleStyle.Width(width).Render("Asking zypper what \"zypper dup\" would change. Nothing is installed."),
+		"",
+		keyStyle.Render(m.spinner.View()) + " " + step,
+		"",
+		helpStyle.Width(width).Render(fmt.Sprintf("%s so far. Refreshing the repositories and working out a big update can take a minute or two.", time.Since(r.started).Truncate(time.Second))),
+	}, "\n")
+}
+
+// progressBar draws a neon bar of the given width, filled to percent.
+func progressBar(percent, width int) string {
+	filled := width * min(max(percent, 0), 100) / 100
+	return okStyle.Render(strings.Repeat("━", filled)) + helpStyle.Render(strings.Repeat("━", width-filled))
 }
