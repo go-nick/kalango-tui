@@ -315,9 +315,17 @@ type batch struct {
 }
 
 // askBatch opens the list an agent asked for; it's checked once the package list is here.
-func (m *Model) askBatch(names []string) tea.Cmd {
+//
+// An agent usually asks for something just published, newer than the package lists,
+// or newer than what they say about it: kalango refreshes them first, so it installs
+// what's really there now. The person types the password only if sudo asks.
+func (m *Model) askBatch(names []string, refreshed bool) tea.Cmd {
 	m.closeScreens()
-	m.batch = &batch{names: names}
+	m.batch = &batch{names: names, refreshed: refreshed}
+	if !refreshed {
+		m.record("AI", "asked to refresh the repositories first")
+		return tea.Batch(m.startPrivileged(refreshPrivileged), loadReposAge)
+	}
 	if m.packages != nil {
 		return tea.Batch(m.checkBatch(), loadReposAge)
 	}
@@ -352,13 +360,9 @@ func (m *Model) checkBatch() tea.Cmd {
 	b.ready = true
 	// Unknown packages may only be newer than the package lists, however recent:
 	// the list stays open, so the person can refresh and look again, or say no
+	// Still missing with fresh lists: the list stays open, naming them; the person
+	// can refresh again or say no
 	if len(b.missing) > 0 {
-		// The agent's list names packages the lists don't have yet: kalango refreshes
-		// them itself, once, so the person only types the password if sudo asks
-		if !b.refreshed {
-			m.record("AI", "asked to refresh the repositories: "+strings.Join(b.missing, ", ")+" may be newer than the package lists")
-			return m.startPrivileged(refreshPrivileged)
-		}
 		return nil
 	}
 	if len(b.install) == 0 {
