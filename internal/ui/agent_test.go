@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -94,7 +95,7 @@ func TestDriveOpensAndSelects(t *testing.T) {
 
 func TestRunStopsAtThePersonsPassword(t *testing.T) {
 	m := fakeModel(t, aiDrive)
-	if _, r := ask(t, m, "run", map[string]string{"action": "Update…"}); !strings.Contains(r.Error, "isn't available yet") {
+	if _, r := ask(t, m, "run", map[string]string{"action": "Install…"}); !strings.Contains(r.Error, "isn't available yet") {
 		t.Fatalf("placeholder ran: %+v", r)
 	}
 	m, r := ask(t, m, "run", map[string]string{"action": "dry-run"})
@@ -455,5 +456,83 @@ func TestNoEventsWhenAIIsOff(t *testing.T) {
 	m.notify("something", "")
 	if len(m.chat.events) != 0 {
 		t.Fatal("events queued with AI access off")
+	}
+}
+
+func TestUpdateOnlyAfterAFreshDryRun(t *testing.T) {
+	m := fakeModel(t, aiDrive)
+	if _, r := ask(t, m, "run", map[string]string{"action": "update"}); !strings.Contains(r.Error, "Run DUP --dry-run first") {
+		t.Fatalf("updated without a dry run: %+v", r)
+	}
+	m = reportWithRemoval(t, aiDrive)
+	// Locks changed after the dry run: review again first
+	m.locksChanged = time.Now().Add(time.Second)
+	if _, r := ask(t, m, "run", map[string]string{"action": "update"}); !strings.Contains(r.Error, "Locks changed") {
+		t.Fatalf("updated after locks changed: %+v", r)
+	}
+	m.locksChanged = time.Time{}
+	m.lastPreviewAt = time.Now().Add(-2 * time.Hour)
+	if _, r := ask(t, m, "run", map[string]string{"action": "update"}); !strings.Contains(r.Error, "over an hour old") {
+		t.Fatalf("updated from an old dry run: %+v", r)
+	}
+	m.lastPreviewAt = time.Now()
+	m, r := ask(t, m, "run", map[string]string{"action": "update"})
+	if r.Error != "" || m.pending == nil || !m.pending.dup {
+		t.Fatalf("update not started: %+v, pending %+v", r, m.pending)
+	}
+	// The password screen shows what the person agrees to, warnings included
+	var mm tea.Model = m
+	mm, _ = mm.Update(sudoCheckedMsg{needsPassword: true})
+	v := plain(mm.(Model).screen())
+	for _, want := range []string{"DUP", "1 change", "✗ gh · removes an app you installed yourself"} {
+		if !strings.Contains(v, want) {
+			t.Fatalf("password screen misses %q:\n%s", want, v)
+		}
+	}
+}
+
+func TestUpdateFromTheReport(t *testing.T) {
+	m := reportWithRemoval(t, aiOff)
+	var mm tea.Model = m
+	mm, _ = mm.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("u")})
+	m = mm.(Model)
+	if m.plan == nil || m.plan.key != updateAll.key {
+		t.Fatalf("u didn't open the update: %+v", m.plan)
+	}
+	if v := plain(m.screen()); !strings.Contains(v, "From the dry run at") || !strings.Contains(v, "enter to update") {
+		t.Fatalf("plan:\n%s", v)
+	}
+	mm, cmd := mm.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if m = mm.(Model); m.pending == nil || !m.pending.dup || cmd == nil {
+		t.Fatalf("enter didn't start the update: %+v", m.pending)
+	}
+}
+
+func TestRunningUpdateCantBeCancelled(t *testing.T) {
+	m := reportWithRemoval(t, aiWatch)
+	m.report = nil
+	cancelled := false
+	m.running = &running{label: "DUP", dup: true, log: "/tmp/x", percent: 40, step: "(400/1000) Installing: vim", started: time.Now(), cancel: func() { cancelled = true }}
+	var mm tea.Model = m
+	mm, _ = mm.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	mm, _ = mm.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("q")})
+	if cancelled || mm.(Model).running == nil {
+		t.Fatal("the running update was stopped")
+	}
+	if v := plain(mm.(Model).View()); !strings.Contains(v, "can't be stopped halfway") || !strings.Contains(v, "(400/1000) Installing: vim") {
+		t.Fatalf("view:\n%s", v)
+	}
+	// It finishes: the report says so, the dry run is used up, a listening agent hears
+	m = mm.(Model)
+	m.dupPreview = m.lastPreview
+	mm = m
+	mm, _ = mm.Update(dupDoneMsg{result: &update.Result{OK: true, Reboot: true, Took: 3 * time.Minute}, log: "/tmp/x"})
+	m = mm.(Model)
+	v := plain(m.reportText)
+	if !strings.Contains(v, "the update is installed") || !strings.Contains(v, "Restart the computer") || m.lastPreview != nil {
+		t.Fatalf("report:\n%s", v)
+	}
+	if len(m.chat.events) == 0 || !strings.Contains(m.chat.events[len(m.chat.events)-1].What, "finished DUP") {
+		t.Fatalf("events %+v", m.chat.events)
 	}
 }

@@ -46,17 +46,18 @@ var (
 		live: true,
 	}
 	updateAll = action{
-		key: "u", label: "Update…",
-		explain: "snapshot first, then zypper; you can undo it from History",
+		key: "u", label: "DUP",
+		explain: "Install the update: zypper dup, exactly what the dry run showed",
 		steps: []string{
-			"Show you what will change, and wait for your OK.",
-			"Take a snapshot of the system, labelled \"kalango: before update\".",
-			"Open zypper here in the terminal. It asks for your password, and sometimes a question: answer as you normally would.",
-			"Take a second snapshot when it's done.",
-			"Check kalango's apps still work.",
-			"Tell you what changed, and whether to restart.",
+			"Use the DUP --dry-run you reviewed: zypper doesn't refresh the repositories in between, so it installs what the dry run showed. Locked packages stay as they are.",
+			"Ask for the root password here.",
+			"snapper takes a snapshot of the system before, and another after (openSUSE's zypper plugin does it).",
+			"zypper downloads and installs everything, accepting package licenses as \"zypper dup\" asks you to. Big updates take a while.",
+			"It keeps going even if this terminal closes, and keeps a log.",
+			"Tell you how it went, and whether to restart.",
 		},
-		undo: "History › Go back to before it. Your files in /home are never touched.",
+		undo: "Boot the snapshot from before the update (the boot menu lists them), then make it permanent with \"snapper rollback\". kalango's History will do this for you later. Your files in /home are never touched.",
+		live: true,
 	}
 	install = action{
 		key: "i", label: "Install…",

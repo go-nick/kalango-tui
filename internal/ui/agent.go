@@ -195,7 +195,7 @@ func (m Model) state() State {
 		s.WaitingFor = "the person to decide whether the AI may drive, watch or nothing"
 	case m.running != nil:
 		s.Screen = "running"
-		s.Running = &runBrief{"DUP --dry-run", m.running.step, m.running.percent, int(time.Since(m.running.started).Seconds())}
+		s.Running = &runBrief{m.running.label, m.running.step, m.running.percent, int(time.Since(m.running.started).Seconds())}
 	case m.password != nil:
 		s.Screen = "password"
 		s.WaitingFor = "the person at the computer to type the root password in kalango. Agents can't do this"
@@ -393,7 +393,7 @@ func (m Model) handleControl(req control.Request) (Model, tea.Cmd, control.Respo
 	case "run":
 		var act *action
 		for _, a := range allActions {
-			if a.key == params.Action || strings.EqualFold(a.label, params.Action) || (params.Action == "dry-run" && a.key == preview.key) {
+			if a.key == params.Action || strings.EqualFold(a.label, params.Action) || (params.Action == "dry-run" && a.key == preview.key) || (params.Action == "update" && a.key == updateAll.key) {
 				a := a
 				act = &a
 			}
@@ -406,6 +406,11 @@ func (m Model) handleControl(req control.Request) (Model, tea.Cmd, control.Respo
 		}
 		if m.running != nil || m.password != nil {
 			return fail("kalango is busy with another action; check state")
+		}
+		if act.key == updateAll.key {
+			if why := m.updateBlocked(); why != "" {
+				return fail("%s", why)
+			}
 		}
 		m.closeScreens()
 		m.plan = act

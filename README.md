@@ -12,6 +12,15 @@ kalango --ask-ai              open the app for an AI agent: first asks you what 
 kalango --version
 ```
 
+## Updating
+
+In the app, **l** runs `DUP --dry-run`: what `zypper dup` would change, with what to watch out
+for first, such as an app you installed that the update would remove. **k** keeps a package as it
+is (a zypper lock). **u** installs the update you just reviewed: `zypper dup` without refreshing
+the repositories in between, so it installs what the dry run showed. snapper takes a snapshot
+before and after. The update can't be stopped halfway, keeps going if the terminal closes, and
+its log stays in `~/.local/state/kalango/updates`. Both ask for the root password, inside kalango.
+
 ## Using it with AI
 
 kalango can be driven by an AI agent while you watch every step on your screen. It's

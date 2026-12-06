@@ -21,11 +21,14 @@ import (
 type privileged struct {
 	label   string // what the password screen says it's for
 	explain string
-	lock    string // package to lock or unlock; empty for the dry run
+	lock    string // package to lock or unlock
 	unlock  bool
+	dup     bool // the real update
 }
 
-func (p privileged) isDryRun() bool { return p.lock == "" }
+func (p privileged) isDryRun() bool { return p.lock == "" && !p.dup }
+
+var dupPrivileged = privileged{label: "DUP", explain: "Install the update: zypper dup, exactly what the dry run showed.", dup: true}
 
 var dryRunPrivileged = privileged{label: "DUP --dry-run", explain: "What would change: asks zypper what an update would do. Installs nothing."}
 
@@ -70,6 +73,9 @@ func (m *Model) runPending(password string) tea.Cmd {
 	m.pending = nil
 	if p == nil || p.isDryRun() {
 		return m.startDryRun(password)
+	}
+	if p.dup {
+		return m.startDup(password)
 	}
 	m.plan, m.password, m.picker = nil, nil, nil
 	m.lockNote = fmt.Sprintf("%s %s…", map[bool]string{true: "releasing", false: "locking"}[p.unlock], p.lock)
