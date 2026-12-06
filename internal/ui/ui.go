@@ -6,16 +6,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/charmbracelet/bubbles/key"
 	"github.com/charmbracelet/bubbles/list"
 	"github.com/charmbracelet/bubbles/spinner"
+	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/go-nick/kalango-tui/internal/inventory"
+	"github.com/go-nick/kalango-tui/internal/update"
 )
 
 // item adapts a package to the list.
@@ -83,10 +86,12 @@ type Model struct {
 	inv        *inventory.Inventory
 	err        error
 	spinner    spinner.Model
-	lists      []list.Model // one per category, indexed by inventory.Category
-	section    int          // which section of the sidebar is open
-	sub        int          // which category within System
-	plan       *action      // a button's "what will happen" page, when open
+	lists      []list.Model    // one per category, indexed by inventory.Category
+	section    int             // which section of the sidebar is open
+	sub        int             // which category within System
+	plan       *action         // a button's "what will happen" page, when open
+	report     *viewport.Model // a finished action's report, scrollable, when open
+	reportErr  string          // why an action couldn't finish
 	all        bool
 	width      int
 	height     int
@@ -134,11 +139,11 @@ type section struct {
 }
 
 var sections = []section{
-	{name: "Overview", acts: []action{checkRelease, checkHealth, preview, update, install, remove, goBack}},
+	{name: "Overview", acts: []action{checkRelease, checkHealth, preview, updateAll, install, remove, goBack}},
 	{name: "kalango", about: "What kalango builds and ships. kalango tests these together before each release.",
 		cats: []inventory.Category{inventory.Core}, acts: []action{checkRelease, checkHealth}},
 	{name: "System", about: "What openSUSE installed: the desktop, the boot chain and the system tools.",
-		cats: []inventory.Category{inventory.Base, inventory.Boot, inventory.System}, acts: []action{preview, update}},
+		cats: []inventory.Category{inventory.Base, inventory.Boot, inventory.System}, acts: []action{preview, updateAll}},
 	{name: "Your apps", about: "What you installed on top. kalango doesn't test these, and never blocks them.",
 		cats: []inventory.Category{inventory.Extras}, acts: []action{install, remove}},
 	{name: "History", about: "Every update kalango ran, with the snapshots to go back to.",
@@ -277,6 +282,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case dryRunMsg:
+		m.plan = nil
+		width, height := m.body()
+		vp := viewport.New(width, height)
+		if msg.err != nil {
+			m.reportErr = msg.err.Error()
+			vp.SetContent(errorStyle.Render("DUP --dry-run didn't finish") + "\n\n" + valueStyle.Width(width).Render(m.reportErr) + "\n\n" + helpStyle.Render("esc to go back"))
+		} else {
+			vp.SetContent(dryRunReport(msg.preview, m.inv, width))
+		}
+		m.report = &vp
+		return m, nil
+
 	case waterTickMsg:
 		m.water.step(m.busy())
 		return m, waterTick()
@@ -311,8 +329,24 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		// A button's plan is open: only going back or quitting
+		// A report is open: scroll it, or close it
+		if m.report != nil {
+			switch {
+			case msg.String() == "esc":
+				m.report, m.reportErr = nil, ""
+			case key.Matches(msg, keys.quit):
+				return m, tea.Quit
+			default:
+				var cmd tea.Cmd
+				*m.report, cmd = m.report.Update(msg)
+				return m, cmd
+			}
+			return m, nil
+		}
 		if m.plan != nil {
 			switch {
+			case msg.String() == "enter" && m.plan.live:
+				return m, m.run(*m.plan)
 			case key.Matches(msg, keys.back):
 				m.plan = nil
 			case key.Matches(msg, keys.quit):
@@ -479,7 +513,7 @@ func (m Model) overview(width int) string {
 		{"kalango", m.coreState(),
 			[]action{checkRelease, checkHealth}},
 		{"System", fmt.Sprintf("%s waiting · last changed %s", plural(m.inv.Updates(sys...), "update"), ago(m.inv.LastChanged(sys...))),
-			[]action{preview, update}},
+			[]action{preview, updateAll}},
 		{"Your apps", fmt.Sprintf("%d installed by you · %s waiting", len(m.inv.In(inventory.Extras, false)), plural(m.inv.Updates(inventory.Extras), "update")),
 			[]action{install, remove}},
 		{"History", "no updates through kalango yet",
@@ -515,9 +549,7 @@ func (m Model) planView(a action, width int) string {
 		labelStyle.Width(width).Render("How to undo it"),
 		valueStyle.Width(width).Render(a.undo),
 		"",
-		reasonStyle.Width(width).Render("Not available yet: this is how it will work. This version doesn't run it."),
-		"",
-		helpStyle.Render("esc to go back"),
+		m.planFooter(a, width),
 	}, "\n")
 }
 
@@ -587,6 +619,8 @@ func (m Model) page() string {
 	s := sections[m.section]
 	var content string
 	switch {
+	case m.report != nil:
+		content = m.report.View()
 	case m.plan != nil:
 		content = m.planView(*m.plan, width)
 	case s.name == "Overview":
@@ -619,7 +653,11 @@ func (m Model) page() string {
 func (m Model) footer() string {
 	k := func(keys, what string) string { return keyStyle.Render(keys) + " " + helpStyle.Render(what) }
 	var parts []string
-	if m.plan != nil {
+	if m.report != nil {
+		parts = []string{k("↑↓ pgup pgdn", "scroll"), k("esc", "close"), k("q", "quit")}
+	} else if m.plan != nil && m.plan.live {
+		parts = []string{k("enter", "run it"), k("esc", "go back"), k("q", "quit")}
+	} else if m.plan != nil {
 		parts = []string{k("esc", "go back"), k("q", "quit")}
 	} else {
 		parts = []string{k("1–"+fmt.Sprint(len(sections))+" or tab", "sections"), k("letters", "run a button")}
@@ -705,4 +743,41 @@ func plural(n int, word string) string {
 		return "1 " + word
 	}
 	return fmt.Sprintf("%d %ss", n, word)
+}
+
+func (m Model) planFooter(a action, width int) string {
+	if a.live {
+		return keyStyle.Render("enter") + valueStyle.Render(" to run it") + helpStyle.Render("    esc to go back")
+	}
+	return reasonStyle.Width(width).Render("Not available yet: this is how it will work. This version doesn't run it.") + "\n\n" + helpStyle.Render("esc to go back")
+}
+
+type dryRunMsg struct {
+	preview *update.Preview
+	err     error
+}
+
+// run starts a live action. The dry run hands the terminal to sudo and zypper,
+// then reads zypper's answer back.
+func (m Model) run(a action) tea.Cmd {
+	if a.key != preview.key {
+		return nil
+	}
+	f, err := os.CreateTemp("", "kalango-dryrun-*.xml")
+	if err != nil {
+		return func() tea.Msg { return dryRunMsg{err: err} }
+	}
+	path := f.Name()
+	f.Close()
+	return tea.ExecProcess(update.DryRunCommand(path), func(runErr error) tea.Msg {
+		defer os.Remove(path)
+		p, err := update.ReadPreview(path)
+		if err != nil {
+			if runErr != nil {
+				err = fmt.Errorf("%v (%v)", err, runErr)
+			}
+			return dryRunMsg{err: err}
+		}
+		return dryRunMsg{preview: p}
+	})
 }

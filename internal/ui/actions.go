@@ -1,14 +1,15 @@
 package ui
 
 // action is a button: what it's called, one line saying what it does, and the steps
-// shown before anything happens. Live actions run; the others open their plan and
-// say they aren't available yet.
+// shown before anything happens. Live actions run from their page with enter; the
+// others say they aren't available yet.
 type action struct {
 	key     string
 	label   string
 	explain string
 	steps   []string
 	undo    string
+	live    bool
 }
 
 var (
@@ -34,16 +35,17 @@ var (
 		undo: "Nothing changes, so there's nothing to undo.",
 	}
 	preview = action{
-		key: "l", label: "What would change",
-		explain: "a dry run of the update; installs nothing",
+		key: "l", label: "DUP --dry-run",
+		explain: "What would change: asks zypper what an update would do. Installs nothing",
 		steps: []string{
-			"Ask zypper what an update would install, update or remove.",
-			"Group it by kalango, system and your apps.",
-			"Point out anything risky: removals, a new kernel, anything kalango needs.",
+			"Ask for the root password here in the terminal: zypper only answers as root, even for a dry run.",
+			"Refresh the repositories and ask zypper what \"zypper dup\" would install, update and remove.",
+			"Show the answer grouped by kalango, System and Your apps, with anything risky first: removals, a new kernel, kalango's own packages.",
 		},
 		undo: "Nothing changes, so there's nothing to undo.",
+		live: true,
 	}
-	update = action{
+	updateAll = action{
 		key: "u", label: "Update…",
 		explain: "snapshot first, then zypper; you can undo it from History",
 		steps: []string{
@@ -92,4 +94,4 @@ var (
 	}
 )
 
-var allActions = []action{checkRelease, checkHealth, preview, update, install, remove, goBack}
+var allActions = []action{checkRelease, checkHealth, preview, updateAll, install, remove, goBack}
