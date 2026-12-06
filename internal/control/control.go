@@ -122,8 +122,13 @@ func Dial(path string) (*Client, error) {
 // Close hangs up.
 func (c *Client) Close() error { return c.conn.Close() }
 
-// Call sends one request and returns its raw result.
+// Call sends one request and returns its raw result, waiting up to 30 seconds.
 func (c *Client) Call(method string, params any) (json.RawMessage, error) {
+	return c.CallTimeout(method, params, 30*time.Second)
+}
+
+// CallTimeout is Call with its own wait, for requests that wait for the person.
+func (c *Client) CallTimeout(method string, params any, wait time.Duration) (json.RawMessage, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.next++
@@ -139,7 +144,7 @@ func (c *Client) Call(method string, params any) (json.RawMessage, error) {
 	if err != nil {
 		return nil, err
 	}
-	c.conn.SetDeadline(time.Now().Add(30 * time.Second))
+	c.conn.SetDeadline(time.Now().Add(wait))
 	if _, err := c.conn.Write(append(line, '\n')); err != nil {
 		return nil, ErrNotRunning
 	}
