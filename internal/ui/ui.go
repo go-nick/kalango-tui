@@ -334,12 +334,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch {
 		case msg.err != nil:
 			m.lockNote = "couldn't change the lock: " + msg.err.Error()
+			m.notify("changing the lock on "+msg.name+" failed: "+msg.err.Error(), "tell the person what went wrong")
 		case msg.unlock:
 			m.lockNote = "released " + msg.name + ": updates may touch it again"
 			m.record(who, "released "+msg.name)
+			m.notify("released "+msg.name+": updates may touch it again", "")
 		default:
 			m.lockNote = "🔒 kept " + msg.name + ": zypper won't update or remove it. Press l to run the dry run again without that"
 			m.record(who, "locked "+msg.name)
+			m.notify("locked "+msg.name+": zypper won't update or remove it", "suggest running the dry run again to see the update without that")
 		}
 		return m, loadLocks
 
@@ -400,10 +403,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.reportErr = msg.err.Error()
 			m.reportText = errorStyle.Render("DUP --dry-run didn't finish") + "\n\n" + valueStyle.Width(width).Render(m.reportErr) + "\n\n" + helpStyle.Render("esc to go back")
 			m.record(who, "DUP --dry-run didn't finish: "+m.reportErr)
+			m.notify("DUP --dry-run didn't finish: "+m.reportErr, "tell the person what went wrong, in plain words")
 		} else {
 			m.reportText = dryRunReport(msg.preview, m.inv, width)
 			m.lastPreview, m.lastPreviewAt = msg.preview, time.Now()
 			m.record(who, fmt.Sprintf("finished DUP --dry-run: %s", plural(msg.preview.Changes(), "change")))
+			warns := 0
+			for _, f := range update.Review(msg.preview, m.inv) {
+				if f.Level == update.Warn {
+					warns++
+				}
+			}
+			m.notify(fmt.Sprintf("DUP --dry-run finished: %s, %s to look at", plural(msg.preview.Changes(), "change"), plural(warns, "warning")),
+				"read kalango_report and go through its watchOut with the person, warnings first")
 		}
 		vp.SetContent(m.reportText)
 		m.report = &vp
@@ -559,6 +571,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case msg.String() == "enter" && m.plan.live:
 				m.aiStarted = false
 				m.record("you", "started "+m.plan.label)
+				m.notify("the person started "+m.plan.label, "wait for it to finish; you'll get an event")
 				cmd := m.run(*m.plan)
 				return m, cmd
 			case key.Matches(msg, keys.back):

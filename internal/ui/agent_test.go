@@ -20,7 +20,7 @@ func fakeModel(t *testing.T, mode aiMode) Model {
 		{Name: "MozillaFirefox", Version: "158.0.1-1.1", Category: inventory.Base, App: true, Installed: true, NewVersion: "161.0-1.1"},
 		{Name: "libfoo1", Version: "1.0-1.1", Category: inventory.Base, Installed: true},
 		{Name: "kernel-default", Version: "7.3.5-2.2", Category: inventory.Boot, App: true, Installed: true},
-		{Name: "gh", Version: "2.102.0-1.1", Category: inventory.Extras, App: true, Installed: true},
+		{Name: "gh", Version: "2.102.0-1.1", Category: inventory.Extras, App: true, Installed: true, UserInstalled: true, Repo: "Main Repository (OSS)"},
 	}}
 	var m tea.Model = New("")
 	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
@@ -421,5 +421,39 @@ func TestAILocksThroughThePersonsPassword(t *testing.T) {
 	_, r = ask(t, mm.(Model), "state", nil)
 	if !strings.Contains(string(r.Result), `"screen":"password"`) {
 		t.Fatalf("state %s", r.Result)
+	}
+}
+
+func TestImportantEventsWakeTheAgent(t *testing.T) {
+	m := fakeModel(t, aiWatch)
+	msg, reply := listenMsg(1)
+	var mm tea.Model = m
+	mm, _ = mm.Update(msg) // the agent listens; nothing yet
+	// The person runs the dry run, which finishes with an app of theirs being removed
+	mm, _ = mm.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("l")})
+	mm, _ = mm.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	got := <-reply
+	if !strings.Contains(string(got.Result), `"status":"event"`) || !strings.Contains(string(got.Result), "the person started DUP --dry-run") {
+		t.Fatalf("start: %s", got.Result)
+	}
+	mm, _ = mm.Update(dryRunMsg{preview: &update.Preview{Remove: []update.Change{{Name: "gh"}}}})
+	msg, reply = listenMsg(2)
+	mm, _ = mm.Update(msg)
+	got = <-reply
+	if !strings.Contains(string(got.Result), "1 warning to look at") || !strings.Contains(string(got.Result), "kalango_report") {
+		t.Fatalf("finish: %s", got.Result)
+	}
+	// The report's watch-out tells the agent why
+	_, r := ask(t, mm.(Model), "report", nil)
+	if !strings.Contains(string(r.Result), `"package":"gh"`) || !strings.Contains(string(r.Result), "removes an app you installed yourself") {
+		t.Fatalf("report: %s", r.Result)
+	}
+}
+
+func TestNoEventsWhenAIIsOff(t *testing.T) {
+	m := fakeModel(t, aiOff)
+	m.notify("something", "")
+	if len(m.chat.events) != 0 {
+		t.Fatal("events queued with AI access off")
 	}
 }
