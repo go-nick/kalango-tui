@@ -110,9 +110,6 @@ func TestRunStopsAtThePersonsPassword(t *testing.T) {
 	if s.Screen != "password" || !strings.Contains(s.WaitingFor, "Agents can't do this") {
 		t.Fatalf("state %+v", s)
 	}
-	if !strings.Contains(m.passwordView(80), "The AI started this") {
-		t.Fatal("the password screen doesn't say the AI started it")
-	}
 	// The AI can't close the person's password screen, nor start anything else
 	if _, r := ask(t, m, "close", nil); !strings.Contains(r.Error, "person's") {
 		t.Fatalf("AI closed the password screen: %+v", r)
@@ -140,6 +137,28 @@ func TestPersonsActionsAreFollowed(t *testing.T) {
 	last := s.RecentActivities[len(s.RecentActivities)-1]
 	if last.Who != "you" || last.What != "opened Your apps" || s.Selected.Name != "gh" {
 		t.Fatalf("activities %+v, selected %+v", s.RecentActivities, s.Selected)
+	}
+}
+
+func TestDrivingIsVisible(t *testing.T) {
+	m := fakeModel(t, aiDrive)
+	if !strings.Contains(plain(m.aiStrip()), "AI is driving · press m to take back control") {
+		t.Fatalf("strip %q", plain(m.aiStrip()))
+	}
+	if m.paneBorder(true) != solar || m.paneBorder(false) != solar {
+		t.Fatal("panes aren't gold while the AI drives")
+	}
+	m, _ = ask(t, m, "open", map[string]string{"section": "History"})
+	if !strings.Contains(plain(m.aiStrip()), "AI: opened History") {
+		t.Fatalf("the strip doesn't show the AI's action: %q", plain(m.aiStrip()))
+	}
+	m.ai = aiWatch
+	if !strings.Contains(plain(m.aiStrip()), "◇ AI: opened History") || m.paneBorder(true) != neon {
+		t.Fatalf("watching: strip %q", plain(m.aiStrip()))
+	}
+	m.ai, m.bannerUntil = aiOff, m.bannerUntil.AddDate(-1, 0, 0)
+	if m.aiStrip() != "" {
+		t.Fatalf("off should show no strip: %q", m.aiStrip())
 	}
 }
 

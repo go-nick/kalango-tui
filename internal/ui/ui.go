@@ -241,7 +241,7 @@ const sidebarW = 23
 // body returns the inner width and height of the main pane.
 func (m Model) body() (int, int) {
 	w := m.width - sidebarW - 3 - 4 // gap, outer padding, border and padding
-	h := m.height - 5               // header, footer, border
+	h := m.height - 6               // header, AI strip, footer, border
 	return max(w, 20), max(h, 5)
 }
 
@@ -368,7 +368,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return mm, cmd
 
 	case waterTickMsg:
-		m.water.step(m.busy())
+		m.water.step(m.busy(), m.ai == aiDrive)
 		return m, waterTick()
 
 	case requiredByMsg:
@@ -565,29 +565,39 @@ func (m Model) header() string {
 	case !m.loadedAt.IsZero():
 		state = helpStyle.Render("read at " + m.loadedAt.Format("15:04:05"))
 	}
-	return lipgloss.NewStyle().Padding(1, 2, 0, 2).Render(title + "   " + sub + "      " + state + "      " + m.aiBadge())
+	return lipgloss.NewStyle().Padding(1, 2, 0, 2).Render(title + "   " + sub + "      " + state)
 }
 
-// aiBadge says in the header what the AI may do, and what it just did.
-func (m Model) aiBadge() string {
+// aiStrip is the full-width line under the header that says what the AI may do,
+// and for a few seconds what it just did. Driving is gold and hard to miss;
+// watching is quiet; off shows nothing.
+func (m Model) aiStrip() string {
+	line := lipgloss.NewStyle().Width(m.width).Padding(0, 2)
+	recent := time.Now().Before(m.bannerUntil)
 	switch {
 	case m.control != "":
-		return helpStyle.Render("AI: " + m.control)
-	case time.Now().Before(m.bannerUntil):
-		return updateStyle.Render("◆ AI: " + m.banner)
-	case m.ai == aiOff:
-		return helpStyle.Render("AI: off")
+		return line.Render(helpStyle.Render("AI: " + m.control))
+	case m.ai == aiDrive && recent:
+		return line.Background(solar).Foreground(black).Bold(true).Render("◆ AI: " + m.banner)
+	case m.ai == aiDrive:
+		return line.Background(solar).Foreground(black).Bold(true).Render("◆ AI is driving · press m to take back control")
+	case m.ai == aiWatch && recent:
+		return line.Render(updateStyle.Render("◇ AI: " + m.banner))
+	case m.ai == aiWatch:
+		return line.Render(helpStyle.Render("◇ AI is watching · press m to change"))
 	}
-	return keyStyle.Render("◆ AI " + m.ai.String())
+	return ""
 }
 
-// aiNote tells the person, on the password screen, that the AI started this and
-// can't type the password for them.
-func (m Model) aiNote(width int) string {
-	if !m.aiStarted {
-		return ""
+// paneBorder is the panes' border colour: gold while the AI drives.
+func (m Model) paneBorder(focused bool) lipgloss.TerminalColor {
+	switch {
+	case m.ai == aiDrive:
+		return solar
+	case focused:
+		return neon
 	}
-	return "\n" + updateStyle.Width(width).Render("The AI started this. Only you can type the password: the AI never sees it.")
+	return sunk
 }
 
 // historyView lists what the AI did, from its log, until kalango runs updates.
@@ -625,7 +635,7 @@ func (m Model) sidebar(height int) string {
 		}
 		rows = append(rows, "  "+num+nameStyle.Render(name)+countStyle.Render(fmt.Sprintf("%6s", count)))
 	}
-	return paneStyle.Width(sidebarW - 2).Height(height).Render(strings.Join(rows, "\n"))
+	return paneStyle.BorderForeground(m.paneBorder(false)).Width(sidebarW - 2).Height(height).Render(strings.Join(rows, "\n"))
 }
 
 // button draws a key cap and a label: [u] Update…
@@ -794,7 +804,7 @@ func (m Model) page() string {
 		content = strings.Join(top, "\n") + "\n" + body
 	}
 	content = lipgloss.NewStyle().Width(width).Height(height).MaxHeight(height).Render(content)
-	return focusedPaneStyle.Render(content)
+	return paneStyle.BorderForeground(m.paneBorder(true)).Render(content)
 }
 
 func (m Model) footer() string {
@@ -861,7 +871,7 @@ func (m Model) screen() string {
 	_, height := m.body()
 	body := lipgloss.JoinHorizontal(lipgloss.Top, m.sidebar(height), " ", m.page())
 	return page.Render(lipgloss.JoinVertical(lipgloss.Left,
-		m.header(), lipgloss.NewStyle().Padding(0, 1).Render(body), m.footer()))
+		m.header(), m.aiStrip(), lipgloss.NewStyle().Padding(0, 1).Render(body), m.footer()))
 }
 
 // coreCounts is how many of kalango's packages are installed, out of all it ships.
@@ -977,7 +987,6 @@ func (m Model) passwordView(width int) string {
 		"",
 		valueStyle.Width(width).Render("zypper only answers as root, even for a dry run. openSUSE asks for the root password, not yours."),
 		helpStyle.Width(width).Render("kalango hands it to sudo once, and doesn't keep or write it anywhere."),
-		m.aiNote(width),
 		"",
 		labelStyle.Width(width).Render("Root password"),
 		m.password.View(),
