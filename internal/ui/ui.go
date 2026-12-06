@@ -246,7 +246,10 @@ func (m *Model) reselect(name string) {
 }
 
 // Layout sizes
-const sidebarW = 23
+const (
+	sidebarW   = 23
+	sidebarTop = 4 // header (2 lines), AI strip, top border
+)
 
 // body returns the inner width and height of the main pane.
 func (m Model) body() (int, int) {
@@ -406,12 +409,23 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.MouseMsg:
-		// Click a section in the sidebar: rows start below the header and the border
-		if m.inv != nil && m.plan == nil && msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft && msg.X <= sidebarW+1 {
-			if row := msg.Y - 3; row >= 0 && row < len(sections) {
+		if m.inv == nil || m.consent || msg.Action != tea.MouseActionPress || msg.Button != tea.MouseButtonLeft {
+			return m, nil
+		}
+		// Click a section in the sidebar: rows start below the header, the AI
+		// strip and the border
+		if m.plan == nil && msg.X <= sidebarW+1 {
+			if row := msg.Y - sidebarTop; row >= 0 && row < len(sections) {
 				m.openSection(row)
 				m.record("you", "opened "+sections[m.section].name)
 				return m, m.requiredByCmd()
+			}
+		}
+		// Click the chat drawer to type in it
+		if m.chat.visible && !m.chat.focused && m.password == nil && msg.X > sidebarW+1 {
+			_, h := m.body()
+			if msg.Y >= sidebarTop-1+h+2 {
+				return m, m.toggleChat()
 			}
 		}
 		return m, nil
@@ -446,6 +460,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, tea.Quit
 			}
 			return m.chatKey(msg)
+		}
+		// t reaches the chat from anywhere: a report, a plan, a running action.
+		// Only typing a password or a filter keeps the letter for itself.
+		if msg.String() == "t" && m.password == nil {
+			if l := m.currentList(); l == nil || l.FilterState() != list.Filtering || m.report != nil || m.plan != nil {
+				return m, m.toggleChat()
+			}
 		}
 		// A button's plan is open: only going back or quitting
 		// Typing the root password
@@ -517,8 +538,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.openSection((m.section + len(sections) - 1) % len(sections))
 				m.record("you", "opened "+sections[m.section].name)
 				return m, m.requiredByCmd()
-			case msg.String() == "t":
-				return m, m.toggleChat()
 			case msg.String() == "m":
 				m.ai = (m.ai + 1) % 3
 				m.record("you", "set AI access to "+m.ai.String())

@@ -9,6 +9,7 @@ import (
 
 	"github.com/go-nick/kalango-tui/internal/control"
 	"github.com/go-nick/kalango-tui/internal/inventory"
+	"github.com/go-nick/kalango-tui/internal/update"
 )
 
 // fakeModel is the app with a small made-up inventory, sized like a terminal.
@@ -277,4 +278,61 @@ func TestConsentWhenAnAgentOpensKalango(t *testing.T) {
 	if m := mm.(Model); m.consent || m.ai != aiDrive {
 		t.Fatalf("consent %v ai %v", m.consent, m.ai)
 	}
+}
+
+// Regression: after the dry run's report opened, esc left the chat and t couldn't
+// get back to it while the report was open.
+func TestChatReachableFromAReport(t *testing.T) {
+	m := fakeModel(t, aiDrive)
+	m, _ = ask(t, m, "say", map[string]string{"text": "Here's the report"})
+	var mm tea.Model = m
+	mm, _ = mm.Update(dryRunMsg{preview: samplePreview()})
+	mm, _ = mm.Update(tea.KeyMsg{Type: tea.KeyEsc}) // leaves the chat to look around
+	if mm.(Model).chat.focused || mm.(Model).report == nil {
+		t.Fatal("esc should leave the chat and keep the report open")
+	}
+	mm, _ = mm.Update(tea.KeyMsg{Type: tea.KeyDown}) // scrolls the report
+	mm, _ = mm.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("t")})
+	if !mm.(Model).chat.focused {
+		t.Fatal("t didn't reach the chat while the report was open")
+	}
+	m = typeAndSend(t, mm.(Model), "what about bitwarden?")
+	if len(m.chat.unsent) != 1 || m.chat.unsent[0].Text != "what about bitwarden?" {
+		t.Fatalf("unsent %+v", m.chat.unsent)
+	}
+}
+
+func TestTStillFiltersALists(t *testing.T) {
+	m := fakeModel(t, aiOff)
+	var mm tea.Model = m
+	mm, _ = mm.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("4")})
+	mm, _ = mm.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("/")})
+	mm, _ = mm.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("t")})
+	if mm.(Model).chat.focused {
+		t.Fatal("t typed into a filter opened the chat")
+	}
+}
+
+func TestClicks(t *testing.T) {
+	m := fakeModel(t, aiOff)
+	var mm tea.Model = m
+	click := func(x, y int) {
+		mm, _ = mm.Update(tea.MouseMsg{X: x, Y: y, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	}
+	click(5, sidebarTop+3)
+	if sections[mm.(Model).section].name != "Your apps" {
+		t.Fatalf("clicked row 4, got %s", sections[mm.(Model).section].name)
+	}
+	m = mm.(Model)
+	m.say("hello")
+	m.chat.focused = false
+	mm = m
+	click(60, m.height-3) // inside the chat drawer
+	if !mm.(Model).chat.focused {
+		t.Fatal("clicking the chat drawer didn't focus it")
+	}
+}
+
+func samplePreview() *update.Preview {
+	return &update.Preview{Upgrade: []update.Change{{Name: "gh", Old: "2.102.0-1.1", New: "2.106.0-1.1"}}}
 }
