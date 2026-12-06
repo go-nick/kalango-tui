@@ -70,7 +70,6 @@ func Review(p *Preview, inv *inventory.Inventory) []Finding {
 func judgeRemoval(c Change, pkg inventory.Package, incoming map[string]string) Finding {
 	f := Finding{Package: c.Name, Level: Info, Risk: "removed"}
 	known := pkg.Name != ""
-	var facts []string
 
 	if known && pkg.Category == inventory.Core {
 		f.Level, f.Risk = Warn, "removes one of kalango's own packages"
@@ -83,34 +82,57 @@ func judgeRemoval(c Change, pkg inventory.Package, incoming map[string]string) F
 		f.Why = "a newer version of the same package comes in with this update"
 		return f
 	}
-	if known {
-		if pkg.UserInstalled && (pkg.Category == inventory.Extras || pkg.Category == inventory.System) {
-			f.Level, f.Risk = Warn, "removes an app you installed yourself"
-			facts = append(facts, "you installed it yourself")
-			f.Suggest = "keep it: lock it (k in the report, or kalango_lock)"
-		} else {
-			facts = append(facts, "it came in as a dependency")
-		}
-		offered := !strings.HasPrefix(pkg.Repo, "none")
-		switch {
-		case !offered && strings.EqualFold(pkg.Vendor, "openSUSE"):
-			facts = append(facts, "openSUSE no longer ships it: no repository offers it")
-		case !offered && pkg.Vendor != "":
-			facts = append(facts, fmt.Sprintf("it was installed from a file (vendor %s), and no repository offers it", pkg.Vendor))
-		case !offered:
-			facts = append(facts, "no repository offers it")
-		}
-	}
-	if len(facts) == 0 {
+	if !known {
 		f.Why = "zypper doesn't say why"
-	} else {
-		f.Why = strings.Join(facts, "; ") + ". zypper's update removes it; it doesn't say more"
+		return f
+	}
+	offered := !strings.HasPrefix(pkg.Repo, "none")
+	openSUSE := strings.EqualFold(pkg.Vendor, "openSUSE")
+	vendor := pkg.Vendor
+	if i := strings.Index(vendor, " <"); i > 0 {
+		vendor = vendor[:i]
+	}
+
+	// The person's own app: always worth a look
+	if pkg.UserInstalled && (pkg.Category == inventory.Extras || pkg.Category == inventory.System) {
+		f.Level, f.Risk = Warn, "removes an app you installed yourself"
+		f.Suggest = "keep it: lock it (k in the report, or kalango_lock)"
+		switch {
+		case !offered && !openSUSE && vendor != "":
+			f.Why = fmt.Sprintf("You installed it from a downloaded file (vendor %s), and no repository offers it. zypper doesn't say why the update removes it", vendor)
+		case !offered && openSUSE:
+			f.Why = "You installed it, and openSUSE no longer ships it: no repository offers it"
+		default:
+			f.Why = "You installed it. zypper doesn't say why the update removes it"
+		}
+		return f
+	}
+
+	// A dependency openSUSE dropped: zypper only removes it if nothing staying needs it
+	if !offered && openSUSE {
+		f.Level, f.Risk = Expected, "dropped by openSUSE"
+		f.Why = "it came in as a dependency, openSUSE no longer ships it, and nothing that stays on the system needs it"
+		return f
+	}
+	switch {
+	case !offered && vendor != "":
+		f.Why = fmt.Sprintf("it came in as a dependency, from vendor %s, and no repository offers it", vendor)
+	case !offered:
+		f.Why = "it came in as a dependency, and no repository offers it"
+	default:
+		f.Why = "it came in as a dependency. zypper doesn't say why the update removes it"
 	}
 	return f
 }
 
-// stem is a package name without its trailing version-like part, so libjxl0_12
-// and libjxl0_13 match, and libpoppler165 and libpoppler166.
+// stem is a package name without its version-like parts, so libjxl0_12 and
+// libjxl0_13 match, libjxl0_12-x86-64-v3 and libjxl0_13-x86-64-v3, and libpoppler165
+// and libpoppler166.
 func stem(name string) string {
-	return strings.TrimRightFunc(name, func(r rune) bool { return unicode.IsDigit(r) || r == '_' || r == '.' || r == '-' })
+	return strings.Map(func(r rune) rune {
+		if unicode.IsDigit(r) || r == '_' || r == '.' || r == '-' {
+			return -1
+		}
+		return r
+	}, name)
 }

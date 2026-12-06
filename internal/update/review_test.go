@@ -25,7 +25,7 @@ func TestReview(t *testing.T) {
 
 	bw := got["bitwarden"]
 	if bw.Level != Warn || bw.Risk != "removes an app you installed yourself" ||
-		!strings.Contains(bw.Why, "you installed it yourself") || !strings.Contains(bw.Why, "installed from a file (vendor Bitwarden Inc.") ||
+		!strings.Contains(bw.Why, "downloaded file (vendor Bitwarden Inc.)") ||
 		!strings.Contains(bw.Suggest, "lock") {
 		t.Errorf("bitwarden: %+v", bw)
 	}
@@ -35,7 +35,7 @@ func TestReview(t *testing.T) {
 	if f := got["libjxl0_12"]; f.Level != Expected || f.Risk != "replaced by libjxl0_13" {
 		t.Errorf("libjxl: %+v", f)
 	}
-	if f := got["kinit"]; f.Level != Info || !strings.Contains(f.Why, "openSUSE no longer ships it") || !strings.Contains(f.Why, "dependency") {
+	if f := got["kinit"]; f.Level != Expected || f.Risk != "dropped by openSUSE" || !strings.Contains(f.Why, "nothing that stays") {
 		t.Errorf("kinit: %+v", f)
 	}
 	if f := got["quickshell"]; f.Level != Warn || !strings.Contains(f.Why, "not something zypper says") {
@@ -50,7 +50,7 @@ func TestReview(t *testing.T) {
 }
 
 func TestStem(t *testing.T) {
-	for in, want := range map[string]string{"libjxl0_12": "libjxl", "libpoppler165": "libpoppler", "libplist-2_0-4": "libplist", "kinit": "kinit"} {
+	for in, want := range map[string]string{"libjxl0_12": "libjxl", "libjxl0_12-x86-64-v3": "libjxlxv", "libpoppler165": "libpoppler", "libplist-2_0-4": "libplist", "kinit": "kinit"} {
 		if got := stem(in); got != want {
 			t.Errorf("stem(%q) = %q, want %q", in, got, want)
 		}
