@@ -30,3 +30,23 @@ func TestParseCategory(t *testing.T) {
 		t.Fatal("unknown names should fail")
 	}
 }
+
+// zypper's own list of updates, as list-updates --xmlout gives it
+func TestParseUpdates(t *testing.T) {
+	got, err := parseUpdates([]byte(`<?xml version='1.0'?>
+<stream>
+<message type="info">Loading repository data...</message>
+<update-status version="0.6">
+<update-list>
+<update kind="package" name="MozillaFirefox" edition="161.0-1.1" arch="x86_64" edition-old="158.0.1-1.1"><summary>Mozilla Firefox</summary><source url="https://download.opensuse.org/tumbleweed/repo/oss" alias="repo-oss"/></update>
+</update-list>
+</update-status>
+</stream>`))
+	if err != nil || len(got) != 1 || got["MozillaFirefox"] != "161.0-1.1" {
+		t.Fatalf("got %v, %v", got, err)
+	}
+	// Nothing to update
+	if got, err := parseUpdates([]byte(`<stream><update-status version="0.6"><update-list></update-list></update-status></stream>`)); err != nil || len(got) != 0 {
+		t.Fatalf("got %v, %v", got, err)
+	}
+}

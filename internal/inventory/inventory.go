@@ -68,7 +68,7 @@ type Package struct {
 	Group         string    `json:"group,omitempty"` // openSUSE's rpm group, e.g. System/Kernel
 	Summary       string    `json:"summary,omitempty"`
 	Repo          string    `json:"repo"`
-	NewVersion    string    `json:"newVersion,omitempty"` // a newer version a repository offers, if any
+	NewVersion    string    `json:"newVersion,omitempty"` // the version zypper would update to, if any
 	Installed     bool      `json:"installed"`            // false for kalango packages this machine doesn't have
 	InstallTime   time.Time `json:"installTime,omitzero"`
 	Category      Category  `json:"category"`
@@ -119,6 +119,10 @@ func Load(ctx context.Context) (*Inventory, error) {
 	if err != nil {
 		return nil, err
 	}
+	updates, err := listUpdates(ctx)
+	if err != nil {
+		return nil, err
+	}
 	apps := desktopPackages(ctx)
 	bootOwners := owners(ctx, bootDirs)
 
@@ -126,9 +130,7 @@ func Load(ctx context.Context) (*Inventory, error) {
 		p := &pkgs[i]
 		p.Repo = repos[p.Name+" "+p.Version]
 		offer, hasOffer := offers[p.Name]
-		if hasOffer && offer.version != p.Version {
-			p.NewVersion = offer.version
-		}
+		p.NewVersion = updates[p.Name]
 		if p.Repo == "" {
 			if hasOffer {
 				p.Repo = fmt.Sprintf("none for this version; %s has %s", offer.repo, offer.version)
@@ -457,4 +459,33 @@ func helperPackage(name string) bool {
 		}
 	}
 	return false
+}
+
+// listUpdates asks zypper which packages it would update, and to what: newer
+// versions only, that fit with the rest of the system and its locks. A repository
+// can offer another version zypper won't install: an older one, or one from a
+// series the installed packages don't go with. Needs no root.
+func listUpdates(ctx context.Context) (map[string]string, error) {
+	out, stderr, err := run(ctx, "zypper", "--no-refresh", "--xmlout", "--non-interactive", "list-updates", "--type", "package")
+	if err != nil && len(out) == 0 {
+		return nil, fmt.Errorf("zypper list-updates: %v: %s", err, stderr)
+	}
+	return parseUpdates(out)
+}
+
+func parseUpdates(data []byte) (map[string]string, error) {
+	var doc struct {
+		Updates []struct {
+			Name    string `xml:"name,attr"`
+			Edition string `xml:"edition,attr"`
+		} `xml:"update-status>update-list>update"`
+	}
+	if err := xml.Unmarshal(data, &doc); err != nil {
+		return nil, fmt.Errorf("reading zypper's updates: %v", err)
+	}
+	updates := map[string]string{}
+	for _, u := range doc.Updates {
+		updates[u.Name] = u.Edition
+	}
+	return updates, nil
 }
