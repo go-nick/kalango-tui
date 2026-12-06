@@ -17,6 +17,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/go-nick/kalango-tui/internal/control"
+	"github.com/go-nick/kalango-tui/internal/update"
 	"github.com/go-nick/kalango-tui/internal/version"
 )
 
@@ -64,6 +65,12 @@ type (
 	reportInput struct {
 		Upgrades bool `json:"upgrades,omitempty" jsonschema:"also list every package to upgrade; long"`
 	}
+	searchInput struct {
+		Term string `json:"term" jsonschema:"a word in the package's name, for example krohnkite"`
+	}
+	installInput struct {
+		Package string `json:"package" jsonschema:"exact package name, from kalango_search"`
+	}
 	lockInput struct {
 		Package string `json:"package" jsonschema:"exact package name, for example bitwarden"`
 		Unlock  bool   `json:"unlock,omitempty" jsonschema:"release a locked package instead of locking it"`
@@ -102,6 +109,22 @@ func register(s *mcp.Server, socket string) {
 	add(s, socket, &mcp.Tool{Name: "kalango_close", Title: "Close the open page",
 		Description: "Close an open plan or report, back to the section. It can't close the person's password screen.",
 		Annotations: drives}, "close", func(noInput) any { return nil })
+	mcp.AddTool(s, &mcp.Tool{Name: "kalango_search", Title: "Search the repositories",
+		Description: "Search openSUSE's repositories and kalango's for packages with a word in their name: name, summary and whether it's installed. Reads only; works without kalango open.",
+		Annotations: readOnly}, func(ctx context.Context, req *mcp.CallToolRequest, in searchInput) (*mcp.CallToolResult, any, error) {
+		found, err := update.Search(ctx, in.Term)
+		if err != nil {
+			return result(nil, err)
+		}
+		if found == nil {
+			found = []update.Found{}
+		}
+		out, _ := json.Marshal(found)
+		return result(out, nil)
+	})
+	add(s, socket, &mcp.Tool{Name: "kalango_install", Title: "Install a package",
+		Description: "Open a package in kalango, ready to install: the person sees what it is and installs it by pressing enter, then types the root password if sudo asks. Only when the person asked for it. Find the exact name with kalango_search. A listening agent gets the outcome as an event.",
+		Annotations: drives}, "install", func(in installInput) any { return map[string]string{"package": in.Package} })
 	mcp.AddTool(s, &mcp.Tool{Name: "kalango_lock", Title: "Keep or release a package",
 		Description: "Lock a package so zypper never updates or removes it, for example one the update would remove; or release it with unlock. It needs the root password, which only the person can type in kalango. Then check kalango_state: its note says how it went, and locked lists the locks.",
 		Annotations: drives}, func(ctx context.Context, req *mcp.CallToolRequest, in lockInput) (*mcp.CallToolResult, any, error) {
