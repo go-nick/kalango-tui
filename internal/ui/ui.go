@@ -99,34 +99,36 @@ type Model struct {
 	running   *running         // a live action in progress
 
 	// AI agents, through the control socket
-	ai            aiMode     // what agents may do; the person sets it with m
-	control       string     // the socket's state, for the header
-	activities    []activity // what happened lately, by the person or the AI
-	banner        string     // the AI's latest action, shown for a few seconds
-	bannerUntil   time.Time
-	aiStarted     bool            // the open action was started by the AI
-	lastPreview   *update.Preview // the latest dry run, for agents
-	lastPreviewAt time.Time
-	reportText    string          // the open report, as drawn
-	chat          chat            // talking with the AI agent
-	pending       *privileged     // a root action waiting for sudo
-	picker        *lockPicker     // keeping or releasing packages, from the report
-	locks         map[string]bool // packages zypper keeps as they are
-	lockNote      string          // the outcome of the last lock change
-	locksChanged  time.Time       // when kalango last changed a lock
-	planNote      string          // why the plan on screen can't run yet
-	dupPreview    *update.Preview // the dry run the running update installs
-	dupConfirmed  bool            // the person pressed enter on the update's summary
-	consent       bool            // an agent opened kalango and the person hasn't answered yet
-	all           bool
-	width         int
-	height        int
-	requiredBy    map[string][]string
-	started       time.Time
-	water         water
-	refreshing    bool      // reloading on request, with the old list still shown
-	loadedAt      time.Time // when the inventory was last read
-	status        string    // a problem with the last refresh
+	ai               aiMode     // what agents may do; the person sets it with m
+	control          string     // the socket's state, for the header
+	activities       []activity // what happened lately, by the person or the AI
+	banner           string     // the AI's latest action, shown for a few seconds
+	bannerUntil      time.Time
+	aiStarted        bool            // the open action was started by the AI
+	lastPreview      *update.Preview // the latest dry run, for agents
+	lastPreviewAt    time.Time
+	reportText       string          // the open report, as drawn
+	chat             chat            // talking with the AI agent
+	pending          *privileged     // a root action waiting for sudo
+	picker           *lockPicker     // keeping or releasing packages, from the report
+	locks            map[string]bool // packages zypper keeps as they are
+	lockNote         string          // the outcome of the last lock change
+	locksChanged     time.Time       // when kalango last changed a lock
+	planNote         string          // why the plan on screen can't run yet
+	dupPreview       *update.Preview // the dry run the running update installs
+	dupConfirmed     bool            // the person pressed enter on the update's summary
+	finder           *finder         // searching for a package to install
+	installConfirmed bool            // the person pressed enter on the package to install
+	consent          bool            // an agent opened kalango and the person hasn't answered yet
+	all              bool
+	width            int
+	height           int
+	requiredBy       map[string][]string
+	started          time.Time
+	water            water
+	refreshing       bool      // reloading on request, with the old list still shown
+	loadedAt         time.Time // when the inventory was last read
+	status           string    // a problem with the last refresh
 }
 
 // New returns the app, which starts by loading the inventory.
@@ -399,7 +401,67 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if r.dup {
 			return m.Update(dupDoneMsg{result: msg.event.Result, err: msg.event.Err, log: r.log})
 		}
+		if r.install != "" {
+			return m.Update(installDoneMsg{name: r.install, result: msg.event.Result, err: msg.event.Err, log: r.log})
+		}
 		return m.Update(dryRunMsg{preview: msg.event.Preview, err: msg.event.Err})
+
+	case foundMsg:
+		if f := m.finder; f != nil {
+			f.busy, f.term, f.results, f.index, f.err = false, msg.term, msg.results, 0, ""
+			if msg.err != nil {
+				f.err = msg.err.Error()
+			}
+			if len(f.results) == 0 {
+				f.typing = true
+				f.input.Focus()
+			} else { // the results take the keys: ↑↓ and enter
+				f.typing = false
+				f.input.Blur()
+			}
+			// An agent asked for this package: open it, for the person's enter
+			for _, r := range f.results {
+				if f.autoPick != "" && r.Name == f.autoPick {
+					f.autoPick = ""
+					return m, m.pick(r)
+				}
+			}
+		}
+		return m, nil
+
+	case offersMsg:
+		if f := m.finder; f != nil && f.picked != nil && f.picked.Name == msg.name {
+			f.busy, f.offers = false, msg.offers
+			if msg.err != nil {
+				f.err = msg.err.Error()
+			}
+		}
+		return m, nil
+
+	case installDoneMsg:
+		who := "you"
+		if m.aiStarted {
+			who = "AI"
+		}
+		m.aiStarted = false
+		width, height := m.body()
+		vp := viewport.New(width, height)
+		m.reportText = installReport(msg, width)
+		vp.SetContent(m.reportText)
+		m.report = &vp
+		var what string
+		switch {
+		case msg.err != nil:
+			what = "couldn't start installing " + msg.name + ": " + msg.err.Error()
+		case msg.result.OK:
+			what = "installed " + msg.name
+		default:
+			what = msg.name + " isn't installed: " + msg.result.Note
+		}
+		m.record(who, what)
+		m.notify(what, "tell the person how it went, in plain words")
+		m.refreshing = true
+		return m, tea.Batch(load, loadLocks, m.spinner.Tick)
 
 	case dupDoneMsg:
 		who := "you"
@@ -487,7 +549,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case spinner.TickMsg:
-		if (m.inv == nil && m.err == nil) || m.refreshing || m.running != nil || (m.password != nil && m.passErr == "checking…") || m.chatPending() {
+		if (m.inv == nil && m.err == nil) || m.refreshing || m.running != nil || (m.password != nil && m.passErr == "checking…") || m.chatPending() || (m.finder != nil && m.finder.busy) {
 			var cmd tea.Cmd
 			m.spinner, cmd = m.spinner.Update(msg)
 			return m, cmd
@@ -549,7 +611,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		// t reaches the chat from anywhere: a report, a plan, a running action.
 		// Only typing a password or a filter keeps the letter for itself.
-		if msg.String() == "t" && m.password == nil {
+		if msg.String() == "t" && m.password == nil && (m.finder == nil || !m.finder.typing) {
 			if l := m.currentList(); l == nil || l.FilterState() != list.Filtering || m.report != nil || m.plan != nil {
 				return m, m.toggleChat()
 			}
@@ -559,7 +621,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.password != nil {
 			switch msg.String() {
 			case "esc":
-				m.password, m.passErr, m.pending, m.dupConfirmed = nil, "", nil, false
+				m.password, m.passErr, m.pending, m.dupConfirmed, m.installConfirmed = nil, "", nil, false, false
 				return m, nil
 			case "enter":
 				if m.password.Value() == "" {
@@ -579,6 +641,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.running.cancel()
 			}
 			return m, nil
+		}
+		// Searching for a package to install
+		if m.finder != nil {
+			if msg.String() == "ctrl+c" {
+				return m, tea.Quit
+			}
+			return m.finderKey(msg)
 		}
 		// Keeping or releasing packages, from the report
 		if m.picker != nil {
@@ -685,6 +754,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			// A button of this section
 			for _, a := range sections[m.section].acts {
+				if msg.String() == a.key && a.key == install.key {
+					m.record("you", "opened Install")
+					return m, m.openFinder("")
+				}
 				if msg.String() == a.key {
 					a := a
 					m.plan = &a
@@ -969,6 +1042,8 @@ func (m Model) page() string {
 		content = m.runningView(width)
 	case m.password != nil:
 		content = m.passwordView(width)
+	case m.finder != nil:
+		content = m.finderView(width, height)
 	case m.picker != nil:
 		content = m.pickerView(width)
 	case m.report != nil:
@@ -1018,6 +1093,12 @@ func (m Model) footer() string {
 		parts = []string{k("esc", "cancel")}
 	} else if m.password != nil {
 		parts = []string{k("enter", "check the password"), k("esc", "cancel")}
+	} else if f := m.finder; f != nil && f.picked != nil {
+		parts = []string{k("enter", "install"), k("esc", "back to the results")}
+	} else if f != nil && f.typing {
+		parts = []string{k("enter", "search"), k("↓", "the results"), k("esc", "close")}
+	} else if f != nil {
+		parts = []string{k("↑↓", "choose"), k("enter", "look at it"), k("s", "search again"), k("esc", "close")}
 	} else if m.report != nil {
 		parts = []string{k("↑↓ pgup pgdn", "scroll"), k("k", "keep or release packages"), k("l", "run the dry run again")}
 		if m.lastPreview != nil {
@@ -1157,6 +1238,7 @@ type dryRunEventMsg struct{ event update.Event }
 
 // running is a live action in progress: what zypper is doing right now.
 type running struct {
+	install string // the package being installed
 	label   string
 	dup     bool   // the real update: can't be cancelled
 	log     string // where the real update's output is kept

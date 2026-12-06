@@ -95,7 +95,7 @@ func TestDriveOpensAndSelects(t *testing.T) {
 
 func TestRunStopsAtThePersonsPassword(t *testing.T) {
 	m := fakeModel(t, aiDrive)
-	if _, r := ask(t, m, "run", map[string]string{"action": "Install…"}); !strings.Contains(r.Error, "isn't available yet") {
+	if _, r := ask(t, m, "run", map[string]string{"action": "Remove…"}); !strings.Contains(r.Error, "isn't available yet") {
 		t.Fatalf("placeholder ran: %+v", r)
 	}
 	m, r := ask(t, m, "run", map[string]string{"action": "dry-run"})
@@ -545,5 +545,70 @@ func TestRunningUpdateCantBeCancelled(t *testing.T) {
 	}
 	if len(m.chat.events) == 0 || !strings.Contains(m.chat.events[len(m.chat.events)-1].What, "finished DUP") {
 		t.Fatalf("events %+v", m.chat.events)
+	}
+}
+
+func TestInstallFromSearch(t *testing.T) {
+	m := fakeModel(t, aiOff)
+	m.openSection(3) // Your apps
+	var mm tea.Model = m
+	mm, _ = mm.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("i")})
+	m = mm.(Model)
+	if m.finder == nil || !m.finder.typing {
+		t.Fatalf("i didn't open the search: %+v", m.finder)
+	}
+	// Typing t goes into the search box, not to the chat
+	mm, _ = mm.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("t")})
+	if m = mm.(Model); m.finder.input.Value() != "t" || m.chat.focused {
+		t.Fatalf("t: %q, chat %v", m.finder.input.Value(), m.chat.focused)
+	}
+	mm, _ = mm.Update(foundMsg{term: "kroh", results: []update.Found{{Name: "krohnkite", Summary: "A dynamic tiling extension for KWin 6"}, {Name: "gh", Installed: true}}})
+	m = mm.(Model)
+	if v := plain(m.screen()); !strings.Contains(v, "krohnkite  A dynamic tiling") || !strings.Contains(v, "✓ gh") {
+		t.Fatalf("results:\n%s", v)
+	}
+	mm, _ = mm.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	mm, _ = mm.Update(offersMsg{name: "krohnkite", offers: []update.Offer{{Version: "0.9.10.0-1.1", Repo: "Main Repository (OSS)"}}})
+	if v := plain(mm.(Model).screen()); !strings.Contains(v, "0.9.10.0-1.1") || !strings.Contains(v, "enter to install") {
+		t.Fatalf("package:\n%s", v)
+	}
+	mm, cmd := mm.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if m = mm.(Model); m.pending == nil || m.pending.install != "krohnkite" || !m.installConfirmed || cmd == nil {
+		t.Fatalf("enter didn't start installing: %+v", m.pending)
+	}
+	if mm, _ = mm.Update(sudoCheckedMsg{needsPassword: true}); !strings.Contains(plain(mm.(Model).screen()), "Install krohnkite") {
+		t.Fatal("the password screen doesn't say what it's for")
+	}
+	// Done: the report names what came along
+	mm, _ = mm.Update(installDoneMsg{name: "krohnkite", log: "/tmp/x", result: &update.Result{OK: true, Changes: &update.Preview{Install: []update.Change{{Name: "krohnkite"}, {Name: "p7zip"}}}}})
+	v := plain(mm.(Model).reportText)
+	if !strings.Contains(v, "✓ krohnkite is installed") || !strings.Contains(v, "Also installed") || !strings.Contains(v, "p7zip") {
+		t.Fatalf("report:\n%s", v)
+	}
+}
+
+func TestAIInstallWaitsForTheEnter(t *testing.T) {
+	m := fakeModel(t, aiWatch)
+	if _, r := ask(t, m, "install", map[string]string{"package": "krohnkite"}); !strings.Contains(r.Error, "not drive") {
+		t.Fatalf("watch mode installed: %+v", r)
+	}
+	m.ai = aiDrive
+	m, r := ask(t, m, "install", map[string]string{"package": "krohnkite"})
+	if r.Error != "" || m.finder == nil || m.finder.autoPick != "krohnkite" {
+		t.Fatalf("install: %+v", r)
+	}
+	var mm tea.Model = m
+	mm, _ = mm.Update(foundMsg{term: "krohnkite", results: []update.Found{{Name: "krohnkite"}}})
+	mm, _ = mm.Update(offersMsg{name: "krohnkite", offers: []update.Offer{{Version: "1", Repo: "OSS"}}})
+	m = mm.(Model)
+	if m.finder.picked == nil || m.pending != nil {
+		t.Fatal("the AI's install didn't stop at the package")
+	}
+	if !strings.Contains(plain(m.screen()), "The AI asks to install this") {
+		t.Fatalf("screen:\n%s", plain(m.screen()))
+	}
+	// A stray sudo answer can't install it
+	if mm, _ = mm.Update(sudoCheckedMsg{needsPassword: false}); mm.(Model).running != nil {
+		t.Fatal("installed without the person's enter")
 	}
 }

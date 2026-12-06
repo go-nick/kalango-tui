@@ -21,6 +21,13 @@ the repositories in between, so it installs what the dry run showed. snapper tak
 before and after. The update can't be stopped halfway, keeps going if the terminal closes, and
 its log stays in `~/.local/state/kalango/updates`. Both ask for the root password, inside kalango.
 
+## Installing
+
+**i** searches openSUSE's repositories and kalango's. Pick a package, press enter, and type
+the root password if sudo asks: zypper adds what the package needs, or changes nothing if it
+can't install it cleanly. snapper takes a snapshot before and after, and the report lists what
+came along.
+
 ## Using it with AI
 
 kalango can be driven by an AI agent while you watch every step on your screen. It's

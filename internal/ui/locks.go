@@ -23,10 +23,15 @@ type privileged struct {
 	explain string
 	lock    string // package to lock or unlock
 	unlock  bool
-	dup     bool // the real update
+	dup     bool   // the real update
+	install string // package to install
 }
 
-func (p privileged) isDryRun() bool { return p.lock == "" && !p.dup }
+func (p privileged) isDryRun() bool { return p.lock == "" && !p.dup && p.install == "" }
+
+func installPrivileged(name string) privileged {
+	return privileged{label: "Install " + name, explain: "zypper installs " + name + ", with what it needs.", install: name}
+}
 
 var dupPrivileged = privileged{label: "DUP", explain: "Install the update: zypper dup, exactly what the dry run showed.", dup: true}
 
@@ -76,6 +81,13 @@ func (m *Model) runPending(password string) tea.Cmd {
 	}
 	if p.isDryRun() {
 		return m.startDryRun(password)
+	}
+	if p.install != "" {
+		if !m.installConfirmed { // never without the person's enter on the package
+			return nil
+		}
+		m.installConfirmed = false
+		return m.startInstall(password, p.install)
 	}
 	if p.dup {
 		if !m.dupConfirmed { // never without the person's enter on the summary

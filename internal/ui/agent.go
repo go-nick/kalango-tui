@@ -199,6 +199,12 @@ func (m Model) state() State {
 	case m.password != nil:
 		s.Screen = "password"
 		s.WaitingFor = "the person at the computer to type the root password in kalango. Agents can't do this"
+	case m.finder != nil && m.finder.picked != nil:
+		s.Screen = "install"
+		s.Plan = m.finder.picked.Name
+		s.WaitingFor = "the person to press enter to install it"
+	case m.finder != nil:
+		s.Screen = "search"
 	case m.picker != nil:
 		s.Screen = "locks"
 	case m.report != nil:
@@ -404,6 +410,9 @@ func (m Model) handleControl(req control.Request) (Model, tea.Cmd, control.Respo
 		if !act.live {
 			return fail("%s isn't available yet in this version of kalango", act.label)
 		}
+		if act.key == install.key {
+			return fail("to install, find the package with kalango_search, then use kalango_install")
+		}
 		if m.running != nil || m.password != nil {
 			return fail("kalango is busy with another action; check state")
 		}
@@ -425,6 +434,20 @@ func (m Model) handleControl(req control.Request) (Model, tea.Cmd, control.Respo
 		m.record("AI", "started "+act.label)
 		cmd := m.run(*act)
 		mm, _, r := ok(map[string]string{"started": act.label, "next": "If sudo needs it, kalango now asks the person at the computer for the root password. Poll state until screen is \"report\"."})
+		return mm, cmd, r
+
+	case "install":
+		if params.Package == "" {
+			return fail("install needs a package name")
+		}
+		if m.running != nil || m.password != nil || m.pending != nil {
+			return fail("kalango is busy with another action; check state")
+		}
+		cmd := m.openFinder(params.Package)
+		m.finder.autoPick = params.Package
+		m.aiStarted = true
+		m.record("AI", "asked to install "+params.Package+": waiting for your enter")
+		mm, _, r := ok(map[string]string{"waiting": "install " + params.Package, "next": "kalango shows the person the package; it's installed only when they press enter there, and may ask for the root password. Wait for the event in kalango_listen, or poll kalango_state."})
 		return mm, cmd, r
 
 	case "lock", "unlock":
@@ -481,7 +504,7 @@ func (m Model) chatAllowed() string {
 
 // closeScreens closes a plan or report, back to the section.
 func (m *Model) closeScreens() {
-	m.plan, m.report, m.reportErr = nil, nil, ""
+	m.plan, m.report, m.reportErr, m.finder = nil, nil, "", nil
 	if l := m.currentList(); l != nil && l.FilterState() != list.Unfiltered {
 		l.ResetFilter()
 	}

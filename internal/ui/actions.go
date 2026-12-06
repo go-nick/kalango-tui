@@ -61,14 +61,15 @@ var (
 	}
 	install = action{
 		key: "i", label: "Install…",
-		explain: "find a package and add it; snapshot first",
+		explain: "search the repositories and add a package",
 		steps: []string{
-			"Search the repositories for what you want.",
-			"Take a snapshot of the system.",
-			"Open zypper here to install it; it asks for your password.",
-			"Refresh the list, so it shows under Your apps.",
+			"Search openSUSE's repositories and kalango's.",
+			"Pick a package, and press enter.",
+			"Type the root password, if sudo asks. zypper adds what the package needs; snapper takes a snapshot before and after.",
+			"It shows up under Your apps.",
 		},
-		undo: "Remove it again, or History › Go back to before it.",
+		undo: "Remove it again, or boot the snapshot from before it.",
+		live: true,
 	}
 	remove = action{
 		key: "x", label: "Remove…",
