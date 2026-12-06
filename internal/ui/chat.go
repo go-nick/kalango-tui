@@ -24,6 +24,29 @@ type chatMessage struct {
 	Text string    `json:"text"`
 }
 
+// chatEvent is something important an agent should know without the person
+// writing: a dry run finished, a lock changed, something failed.
+type chatEvent struct {
+	Time time.Time `json:"time"`
+	What string    `json:"what"`
+	Next string    `json:"next,omitempty"` // what the agent can do about it
+}
+
+const keepEvents = 20
+
+// notify queues an important event for the agent, and hands it over at once if
+// it's listening. Only when an AI may at least watch.
+func (m *Model) notify(what, next string) {
+	if m.ai == aiOff {
+		return
+	}
+	m.chat.events = append(m.chat.events, chatEvent{time.Now(), what, next})
+	if len(m.chat.events) > keepEvents {
+		m.chat.events = m.chat.events[len(m.chat.events)-keepEvents:]
+	}
+	m.answerListener()
+}
+
 // listener is an agent waiting for the person's reply, until a moment before its
 // request gives up, so a late reply waits for the next one instead of being lost.
 type listener struct {
@@ -38,6 +61,7 @@ type chat struct {
 	closed   bool // the person ended the chat with /done
 	messages []chatMessage
 	unsent   []chatMessage // replies the agent hasn't collected yet
+	events   []chatEvent   // important things that happened, not yet collected
 	waiting  *listener
 	// thinkingSince is when the agent collected the person's reply and hasn't
 	// answered yet: kalango shows it's working on it, so the wait never looks broken
@@ -108,45 +132,54 @@ func (m *Model) answerListener() {
 		m.chat.waiting = nil
 		return
 	}
-	switch {
-	case m.chat.closed:
-		l.reply <- listenAnswer(l.id, "closed", nil)
-	case len(m.chat.unsent) > 0:
-		l.reply <- listenAnswer(l.id, "replied", m.chat.unsent)
-		m.chat.thinkingSince = time.Now()
-		m.chat.unsent = nil
-	default:
+	if !m.handOver(l.id, l.reply) {
 		return
 	}
 	m.chat.waiting = nil
 }
 
-func listenAnswer(id int, status string, msgs []chatMessage) control.Response {
+// handOver gives a listening agent whatever is waiting: the end of the chat, the
+// person's replies, important events. It reports whether there was anything.
+func (m *Model) handOver(id int, reply chan control.Response) bool {
+	switch {
+	case m.chat.closed:
+		reply <- listenAnswer(id, "closed", nil, nil)
+	case len(m.chat.unsent) > 0:
+		reply <- listenAnswer(id, "replied", m.chat.unsent, m.chat.events)
+		m.chat.thinkingSince = time.Now()
+		m.chat.unsent, m.chat.events = nil, nil
+	case len(m.chat.events) > 0:
+		reply <- listenAnswer(id, "event", nil, m.chat.events)
+		m.chat.events = nil
+	default:
+		return false
+	}
+	return true
+}
+
+func listenAnswer(id int, status string, msgs []chatMessage, events []chatEvent) control.Response {
 	if msgs == nil {
 		msgs = []chatMessage{}
+	}
+	if events == nil {
+		events = []chatEvent{}
 	}
 	out, _ := json.Marshal(struct {
 		Status   string        `json:"status"`
 		Messages []chatMessage `json:"messages"`
-	}{status, msgs})
+		Events   []chatEvent   `json:"events"`
+	}{status, msgs, events})
 	return control.Response{ID: id, Result: out}
 }
 
 // listen answers an agent's listen request now if it can, or keeps it waiting for
 // the person. It reports whether the request was answered.
 func (m *Model) listen(msg ControlMsg) bool {
-	switch {
-	case m.chat.closed:
-		msg.Reply <- listenAnswer(msg.Req.ID, "closed", nil)
-	case len(m.chat.unsent) > 0:
-		msg.Reply <- listenAnswer(msg.Req.ID, "replied", m.chat.unsent)
-		m.chat.thinkingSince = time.Now()
-		m.chat.unsent = nil
-	default:
-		m.chat.waiting = &listener{msg.Req.ID, msg.Reply, time.Now().Add(listenWindow)}
-		return false
+	if m.handOver(msg.Req.ID, msg.Reply) {
+		return true
 	}
-	return true
+	m.chat.waiting = &listener{msg.Req.ID, msg.Reply, time.Now().Add(listenWindow)}
+	return false
 }
 
 // chatKey handles a key while the person is typing in the chat.
