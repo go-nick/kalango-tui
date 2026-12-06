@@ -61,6 +61,9 @@ type (
 	runInput struct {
 		Action string `json:"action" jsonschema:"dry-run: asks zypper what an update would change. The only action available so far"`
 	}
+	reportInput struct {
+		Upgrades bool `json:"upgrades,omitempty" jsonschema:"also list every package to upgrade; long"`
+	}
 	lockInput struct {
 		Package string `json:"package" jsonschema:"exact package name, for example bitwarden"`
 		Unlock  bool   `json:"unlock,omitempty" jsonschema:"release a locked package instead of locking it"`
@@ -79,11 +82,11 @@ func register(s *mcp.Server, socket string) {
 		Description: "What's on the person's kalango screen right now, as data: the open section and tab, the selected package and its status, an open plan, the password screen, a running action and its progress, the report text, counts of updates, the buttons on screen, what the AI may do, and recent activity by the person and the AI.",
 		Annotations: readOnly}, "state", func(noInput) any { return nil })
 	add(s, socket, &mcp.Tool{Name: "kalango_inventory", Title: "What's installed",
-		Description: "Packages on this machine by kalango's categories, with version, repository, waiting update, why each is in its category, and whether the person asked for it. Apps only unless all is set.",
+		Description: "Packages on this machine by kalango's categories: name, version, waiting update, category, summary, whether the person installed it and whether it's locked. Apps only unless all is set; narrow it with category.",
 		Annotations: readOnly}, "inventory", func(in inventoryInput) any { return in })
 	add(s, socket, &mcp.Tool{Name: "kalango_report", Title: "The latest dry run",
-		Description: "The latest DUP --dry-run result. watchOut is kalango's judgement, to go through with the person first: each finding has a level (warn, info, expected), the risk, why as far as facts on the machine show, and a suggestion. preview has the raw lists: packages to upgrade, install, remove or downgrade, download size, whether a restart is needed, and zypper's problems.",
-		Annotations: readOnly}, "report", func(noInput) any { return nil })
+		Description: "The latest DUP --dry-run result. watchOut is kalango's judgement, to go through with the person first: each finding has a level (warn, info, expected), the risk, why as far as facts on the machine show, and a suggestion. Then counts, download size, whether a restart is needed, zypper's problems, and the packages to remove, install or downgrade. Upgrades are only counted (a Tumbleweed update has over a thousand); set upgrades to list them.",
+		Annotations: readOnly}, "report", func(in reportInput) any { return in })
 	add(s, socket, &mcp.Tool{Name: "kalango_open", Title: "Open a section",
 		Description: "Open a section of kalango on the person's screen, and a tab within System.",
 		Annotations: drives}, "open", func(in openInput) any { return in })

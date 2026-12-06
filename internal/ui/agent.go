@@ -203,7 +203,7 @@ func (m Model) state() State {
 		s.Screen = "locks"
 	case m.report != nil:
 		s.Screen = "report"
-		s.Report = plain(m.reportText)
+		s.Report = "read it with kalango_report"
 	case m.plan != nil:
 		s.Screen = "plan"
 		s.Plan = m.plan.label
@@ -271,6 +271,7 @@ func (m Model) handleControl(req control.Request) (Model, tea.Cmd, control.Respo
 		Tab      string `json:"tab"`
 		Package  string `json:"package"`
 		Action   string `json:"action"`
+		Upgrades bool   `json:"upgrades"`
 	}
 	if len(req.Params) > 0 {
 		if err := json.Unmarshal(req.Params, &params); err != nil {
@@ -308,20 +309,25 @@ func (m Model) handleControl(req control.Request) (Model, tea.Cmd, control.Respo
 			}
 			out = m.inv.In(c, params.All)
 		}
-		if out == nil {
-			out = []inventory.Package{}
+		brief := []invBrief{}
+		for _, p := range out {
+			brief = append(brief, invBrief{p.Name, p.Version, p.NewVersion, p.Category.String(), p.Summary, p.UserInstalled, p.Locked})
 		}
-		return ok(out)
+		return ok(brief)
 
 	case "report":
 		if m.lastPreview == nil {
 			return fail("there's no dry-run report yet; run the dry-run action first")
 		}
-		return ok(struct {
-			At       time.Time        `json:"at"`
-			WatchOut []update.Finding `json:"watchOut"`
-			Preview  *update.Preview  `json:"preview"`
-		}{m.lastPreviewAt, nonNil(update.Review(m.lastPreview, m.inv)), m.lastPreview})
+		p := m.lastPreview
+		r := reportBrief{At: m.lastPreviewAt, WatchOut: nonNil(update.Review(p, m.inv)),
+			DownloadSize: p.DownloadSize, NeedReboot: p.NeedReboot, Problems: p.Problems,
+			Remove: p.Remove, Install: p.Install, Downgrade: p.Downgrade}
+		r.Counts.Upgrade, r.Counts.Install, r.Counts.Remove, r.Counts.Downgrade = len(p.Upgrade), len(p.Install), len(p.Remove), len(p.Downgrade)
+		if params.Upgrades {
+			r.Upgrade = p.Upgrade
+		}
+		return ok(r)
 
 	case "open":
 		for i, s := range sections {
@@ -474,4 +480,37 @@ func nonNil(f []update.Finding) []update.Finding {
 		return []update.Finding{}
 	}
 	return f
+}
+
+// invBrief is a package as agents get it in a list: enough to talk about it, small
+// enough for an agent to read hundreds.
+type invBrief struct {
+	Name          string `json:"name"`
+	Version       string `json:"version"`
+	NewVersion    string `json:"newVersion,omitempty"`
+	Category      string `json:"category"`
+	Summary       string `json:"summary"`
+	UserInstalled bool   `json:"userInstalled,omitempty"`
+	Locked        bool   `json:"locked,omitempty"`
+}
+
+// reportBrief is the dry run as agents get it: the judgement first, then what
+// matters in the raw lists. A Tumbleweed update upgrades over a thousand
+// packages, so upgrades are counted, and listed only when asked.
+type reportBrief struct {
+	At       time.Time        `json:"at"`
+	WatchOut []update.Finding `json:"watchOut"`
+	Counts   struct {
+		Upgrade   int `json:"upgrade"`
+		Install   int `json:"install"`
+		Remove    int `json:"remove"`
+		Downgrade int `json:"downgrade"`
+	} `json:"counts"`
+	DownloadSize int64           `json:"downloadSize"`
+	NeedReboot   bool            `json:"needReboot"`
+	Problems     []string        `json:"problems"`
+	Remove       []update.Change `json:"remove"`
+	Install      []update.Change `json:"install"`
+	Downgrade    []update.Change `json:"downgrade"`
+	Upgrade      []update.Change `json:"upgrade,omitempty"`
 }
