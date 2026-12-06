@@ -1,8 +1,10 @@
 package update
 
 import (
+	"context"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -78,5 +80,68 @@ func TestClosingNotes(t *testing.T) {
 	notes, reboot := closingNotes([]byte(log))
 	if !reboot || len(notes) != 2 || !strings.Contains(notes[0], "(systemd)") || !strings.Contains(notes[1], "still use files") {
 		t.Fatalf("notes %q, reboot %v", notes, reboot)
+	}
+}
+
+func TestExplainInstall(t *testing.T) {
+	if r := explainInstall(4); r.OK || !strings.Contains(r.Note, "changed nothing") {
+		t.Fatalf("%+v", r)
+	}
+	if r := explainInstall(0); !r.OK {
+		t.Fatalf("%+v", r)
+	}
+}
+
+// Live: zypper's real search, no root needed. Skipped where zypper isn't.
+func TestSearchAndOffersLive(t *testing.T) {
+	if _, err := exec.LookPath("zypper"); err != nil {
+		t.Skip()
+	}
+	found, err := Search(context.Background(), "kron")
+	if err != nil || len(found) == 0 {
+		t.Fatalf("found %+v, %v", found, err)
+	}
+	var hit bool
+	for _, f := range found {
+		hit = hit || (f.Name == "krohnkite" && f.Summary != "")
+	}
+	if !hit {
+		t.Fatalf("kron didn't find krohnkite: %+v", found)
+	}
+	offers, err := Offers(context.Background(), "krohnkite")
+	if err != nil || len(offers) == 0 || offers[0].Version == "" || offers[0].Repo == "" {
+		t.Fatalf("offers %+v, %v", offers, err)
+	}
+	if none, err := Search(context.Background(), "no-such-package-kalango-xyz"); err != nil || len(none) != 0 {
+		t.Fatalf("nothing should match: %+v, %v", none, err)
+	}
+}
+
+func TestMatch(t *testing.T) {
+	all := []Found{
+		{Name: "krohnkite", Summary: "A dynamic tiling extension for KWin 6"},
+		{Name: "kronosnet", Summary: "Network abstraction layer"},
+		{Name: "kio-extras", Summary: "Additional KIO slaves for KDE"},
+		{Name: "polonium", Summary: "Auto-tiling for KWin"},
+		{Name: "krita", Summary: "Digital painting"},
+		{Name: "krohnkite", Summary: "A dynamic tiling extension for KWin 6"}, // a second repository
+	}
+	names := func(f []Found) (n []string) {
+		for _, x := range f {
+			n = append(n, x.Name)
+		}
+		return
+	}
+	for term, want := range map[string][]string{
+		"kron":        {"kronosnet", "krohnkite"}, // starts with, then in order
+		"krohn":       {"krohnkite"},
+		"tiling":      {"polonium", "krohnkite"}, // summaries, shorter name first
+		"tiling kwin": {"polonium", "krohnkite"},
+		"KRITA":       {"krita"},
+		"zzz":         nil,
+	} {
+		if got := names(Match(all, term, 10)); strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Errorf("%q: got %v, want %v", term, got, want)
+		}
 	}
 }

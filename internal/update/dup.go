@@ -23,6 +23,7 @@ type Result struct {
 	Reboot   bool     // a restart is needed to finish
 	Problems []string // zypper's own error messages
 	Notes    []string // what zypper said at the end worth knowing, in plain words
+	Changes  *Preview // what zypper did: installed, upgraded, removed
 	Log      string   // the full output, kept on disk
 	Took     time.Duration
 }
@@ -36,10 +37,16 @@ type Result struct {
 // interrupts an update halfway. snapper's zypper plugin takes the snapshots before
 // and after.
 func Dup(password, logDir string) (<-chan Event, string, error) {
+	return runRoot(password, logDir, "dup", explain, "dup", "--auto-agree-with-licenses")
+}
+
+// runRoot runs zypper as root, safe from interruption, following its log. explain
+// turns zypper's exit code into plain words for this action.
+func runRoot(password, logDir, name string, explain func(int) Result, zypperArgs ...string) (<-chan Event, string, error) {
 	if err := os.MkdirAll(logDir, 0o700); err != nil {
 		return nil, "", err
 	}
-	logPath := filepath.Join(logDir, "dup-"+time.Now().Format("2006-01-02-150405")+".xml")
+	logPath := filepath.Join(logDir, name+"-"+time.Now().Format("2006-01-02-150405")+".xml")
 	out, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
 	if err != nil {
 		return nil, "", err
@@ -49,7 +56,7 @@ func Dup(password, logDir string) (<-chan Event, string, error) {
 	if password != "" {
 		args = []string{"-S", "-p", ""}
 	}
-	args = append(args, "zypper", "--non-interactive", "--no-refresh", "--xmlout", "dup", "--auto-agree-with-licenses")
+	args = append(append(args, "zypper", "--non-interactive", "--no-refresh", "--xmlout"), zypperArgs...)
 	cmd := exec.Command("sudo", args...)
 	if password != "" {
 		cmd.Stdin = strings.NewReader(password + "\n")
@@ -103,7 +110,7 @@ func Dup(password, logDir string) (<-chan Event, string, error) {
 		r.Log, r.Took = logPath, time.Since(start)
 		if data, err := os.ReadFile(logPath); err == nil {
 			if p, err := parse(data); err == nil {
-				r.Problems = p.Problems
+				r.Problems, r.Changes = p.Problems, p
 			}
 			notes, reboot := closingNotes(data)
 			r.Notes, r.Reboot = notes, r.Reboot || reboot

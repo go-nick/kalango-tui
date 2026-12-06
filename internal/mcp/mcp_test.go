@@ -62,7 +62,7 @@ func TestToolsForwardToTheSocket(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(tools.Tools) != 12 {
+	if len(tools.Tools) != 14 {
 		t.Fatalf("%d tools", len(tools.Tools))
 	}
 	for _, tool := range tools.Tools {
