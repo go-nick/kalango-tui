@@ -16,6 +16,7 @@ import (
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/go-nick/kalango-tui/internal/control"
 	"github.com/go-nick/kalango-tui/internal/inventory"
@@ -115,6 +116,7 @@ type Model struct {
 	locksChanged  time.Time       // when kalango last changed a lock
 	planNote      string          // why the plan on screen can't run yet
 	dupPreview    *update.Preview // the dry run the running update installs
+	dupConfirmed  bool            // the person pressed enter on the update's summary
 	consent       bool            // an agent opened kalango and the person hasn't answered yet
 	all           bool
 	width         int
@@ -557,7 +559,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.password != nil {
 			switch msg.String() {
 			case "esc":
-				m.password, m.passErr, m.pending = nil, "", nil
+				m.password, m.passErr, m.pending, m.dupConfirmed = nil, "", nil, false
 				return m, nil
 			case "enter":
 				if m.password.Value() == "" {
@@ -625,11 +627,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				m.aiStarted = false
 				m.record("you", "started "+m.plan.label)
+				if m.plan.key == updateAll.key {
+					m.dupConfirmed = true
+				}
 				m.notify("the person started "+m.plan.label, "wait for it to finish; you'll get an event")
 				cmd := m.run(*m.plan)
 				return m, cmd
 			case key.Matches(msg, keys.back):
-				m.plan, m.planNote = nil, ""
+				m.plan, m.planNote, m.aiStarted = nil, "", false
 			case key.Matches(msg, keys.quit):
 				return m, tea.Quit
 			}
@@ -1121,6 +1126,9 @@ func (m Model) planFooter(a action, width int) string {
 	if a.key == updateAll.key && m.planNote != "" {
 		return errorStyle.Width(width).Render(m.planNote) + "\n\n" + helpStyle.Render("l to run the dry run · esc to go back")
 	}
+	if a.key == updateAll.key && m.aiStarted {
+		return updateStyle.Render("The AI asks to install this update. ") + keyStyle.Render("enter") + valueStyle.Render(" to go ahead") + helpStyle.Render("    esc to say no")
+	}
 	if a.key == updateAll.key {
 		return keyStyle.Render("enter") + valueStyle.Render(" to update") + helpStyle.Render("    l to run the dry run again    esc to go back")
 	}
@@ -1248,10 +1256,14 @@ func (m Model) passwordView(width int) string {
 // runningView shows what zypper is doing, so waiting never looks like hanging.
 func (m Model) runningView(width int) string {
 	r := m.running
-	step := valueStyle.Render(r.step)
+	// One line, always: zypper's steps change length many times a second, and a
+	// wrapping line makes the screen jump
+	step := valueStyle.Render(ansi.Truncate(r.step, max(width-4, 10), "…"))
 	if r.percent >= 0 {
 		bar := progressBar(r.percent, min(30, width-10))
 		step += "\n" + bar + helpStyle.Render(fmt.Sprintf(" %d%%", r.percent))
+	} else {
+		step += "\n" // keep the bar's line, so nothing below jumps
 	}
 	if r.dup {
 		return strings.Join([]string{
@@ -1260,7 +1272,9 @@ func (m Model) runningView(width int) string {
 			"",
 			keyStyle.Render(m.spinner.View()) + " " + step,
 			"",
-			helpStyle.Width(width).Render(fmt.Sprintf("%s so far. It keeps going even if this terminal closes. zypper's log: %s", time.Since(r.started).Truncate(time.Second), r.log)),
+			helpStyle.Render(time.Since(r.started).Truncate(time.Second).String() + " so far"),
+			helpStyle.Width(width).Render("It keeps going even if this terminal closes."),
+			helpStyle.Render(ansi.Truncate("zypper's log: "+r.log, width, "…")),
 		}, "\n")
 	}
 	return strings.Join([]string{
