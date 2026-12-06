@@ -69,7 +69,7 @@ type (
 		Term string `json:"term" jsonschema:"a word in the package's name, for example krohnkite"`
 	}
 	installInput struct {
-		Package string `json:"package" jsonschema:"exact package name, from kalango_search"`
+		Packages []string `json:"packages" jsonschema:"exact package names, from kalango_search; several go in one transaction"`
 	}
 	lockInput struct {
 		Package string `json:"package" jsonschema:"exact package name, for example bitwarden"`
@@ -123,8 +123,8 @@ func register(s *mcp.Server, socket string) {
 		return result(out, nil)
 	})
 	add(s, socket, &mcp.Tool{Name: "kalango_install", Title: "Install a package",
-		Description: "Open a package in kalango, ready to install: the person sees what it is and installs it by pressing enter, then types the root password if sudo asks. Only when the person asked for it. Find the exact name with kalango_search. A listening agent gets the outcome as an event.",
-		Annotations: drives}, "install", func(in installInput) any { return map[string]string{"package": in.Package} })
+		Description: "Ask to install one or more packages: kalango lists them for the person, who installs them all with one enter, then types the root password if sudo asks. They go in one zypper transaction. Packages already installed or unknown are skipped; if nothing is left, this fails at once. Only when the person asked for it. Find exact names with kalango_search. A listening agent gets the outcome as an event.",
+		Annotations: drives}, "install", func(in installInput) any { return map[string][]string{"packages": in.Packages} })
 	mcp.AddTool(s, &mcp.Tool{Name: "kalango_lock", Title: "Keep or release a package",
 		Description: "Lock a package so zypper never updates or removes it, for example one the update would remove; or release it with unlock. It needs the root password, which only the person can type in kalango. Then check kalango_state: its note says how it went, and locked lists the locks.",
 		Annotations: drives}, func(ctx context.Context, req *mcp.CallToolRequest, in lockInput) (*mcp.CallToolResult, any, error) {

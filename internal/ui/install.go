@@ -40,7 +40,7 @@ type offersMsg struct {
 }
 
 type installDoneMsg struct {
-	name   string
+	names  []string
 	result *update.Result
 	err    error
 	log    string
@@ -119,7 +119,7 @@ func (m Model) finderKey(msg tea.KeyMsg) (Model, tea.Cmd) {
 			m.installConfirmed = true
 			m.aiStarted = false
 			m.record("you", "asked to install "+f.picked.Name)
-			return m, m.startPrivileged(installPrivileged(f.picked.Name))
+			return m, m.startPrivileged(installPrivileged([]string{f.picked.Name}))
 		}
 		return m, nil
 	}
@@ -231,43 +231,52 @@ func (m Model) pickedView(width int) string {
 }
 
 // startInstall installs the package, following zypper's log.
-func (m *Model) startInstall(password, name string) tea.Cmd {
-	m.finder, m.password = nil, nil
-	events, log, err := update.Install(password, updateLogDir(), name)
+func (m *Model) startInstall(password string, names []string) tea.Cmd {
+	m.finder, m.batch, m.password = nil, nil, nil
+	events, log, err := update.Install(password, updateLogDir(), names...)
 	if err != nil {
-		return func() tea.Msg { return installDoneMsg{name: name, err: err} }
+		return func() tea.Msg { return installDoneMsg{names: names, err: err} }
 	}
-	m.running = &running{label: "Install " + name, install: name, log: log, step: "Starting zypper", percent: -1, started: time.Now(), events: events, cancel: func() {}}
+	m.running = &running{label: "Install " + strings.Join(names, ", "), install: names, log: log, step: "Starting zypper", percent: -1, started: time.Now(), events: events, cancel: func() {}}
 	return tea.Batch(nextEvent(events), m.spinner.Tick)
 }
 
-// installReport says how it went: what came in besides the package.
+// installReport says how it went: what came in besides the packages asked for.
 func installReport(msg installDoneMsg, width int) string {
 	var lines []string
 	add := func(l ...string) { lines = append(lines, l...) }
+	what := strings.Join(msg.names, ", ")
+	verb := "is"
+	if len(msg.names) > 1 {
+		verb = "are"
+	}
 	r := msg.result
 	switch {
 	case msg.err != nil:
-		add(errorStyle.Render("Couldn't start installing "+msg.name), "", valueStyle.Width(width).Render(msg.err.Error()), "", helpStyle.Render("Nothing was changed. esc to close"))
+		add(errorStyle.Render("Couldn't start installing "+what), "", valueStyle.Width(width).Render(msg.err.Error()), "", helpStyle.Render("Nothing was changed. esc to close"))
 		return strings.Join(lines, "\n")
 	case r.OK:
-		add(okStyle.Render("✓ " + msg.name + " is installed"))
+		add(okStyle.Width(width).Render("✓ " + what + " " + verb + " installed"))
 	default:
-		add(errorStyle.Render("✗ " + msg.name + " isn't installed"))
+		add(errorStyle.Width(width).Render("✗ " + what + " " + map[bool]string{true: "aren't", false: "isn't"}[len(msg.names) > 1] + " installed"))
 	}
 	add(subtitleStyle.Render("After "+r.Took.Round(time.Second).String()+"."), "")
 	if r.Note != "" {
 		add(updateStyle.Width(width).Render(r.Note), "")
 	}
 	if c := r.Changes; c != nil && r.OK {
+		asked := map[string]bool{}
+		for _, n := range msg.names {
+			asked[n] = true
+		}
 		var also []string
 		for _, ch := range c.Install {
-			if ch.Name != msg.name {
+			if !asked[ch.Name] {
 				also = append(also, ch.Name)
 			}
 		}
 		if len(also) > 0 {
-			add(titleStyle.Render("Also installed"), valueStyle.Width(width).Render(strings.Join(also, ", ")), helpStyle.Render("zypper added these because "+msg.name+" needs them."), "")
+			add(titleStyle.Render("Also installed"), valueStyle.Width(width).Render(strings.Join(also, ", ")), helpStyle.Width(width).Render("zypper added these because "+what+" need"+map[bool]string{true: "", false: "s"}[len(msg.names) > 1]+" them."), "")
 		}
 		if len(c.Upgrade)+len(c.Remove) > 0 {
 			add(updateStyle.Width(width).Render(fmt.Sprintf("zypper also updated %d and removed %d packages to make it fit.", len(c.Upgrade), len(c.Remove))), "")
@@ -284,8 +293,118 @@ func installReport(msg installDoneMsg, width int) string {
 		add("")
 	}
 	if r.OK {
-		add(helpStyle.Width(width).Render("It's listed under Your apps. To undo it, remove it, or boot the snapshot from before it."))
+		add(helpStyle.Width(width).Render("Apps among them are listed under Your apps. To undo it, remove them, or boot the snapshot from before it."))
 	}
 	add("", titleStyle.Render("zypper's log"), helpStyle.Width(width).Render(msg.log), "", helpStyle.Render("esc to close"))
+	return strings.Join(lines, "\n")
+}
+
+// batch is a list of packages an agent asks to install, waiting for the person's
+// one enter: they go in together, in one zypper transaction.
+type batch struct {
+	names   []string // what the agent asked for
+	install []update.Found
+	already []string // installed before: skipped
+	missing []string // no repository has them: skipped
+	ready   bool     // checked against the package list
+}
+
+// askBatch opens the list an agent asked for; it's checked once the package list is here.
+func (m *Model) askBatch(names []string) tea.Cmd {
+	m.closeScreens()
+	m.batch = &batch{names: names}
+	if m.packages != nil {
+		m.checkBatch()
+		return nil
+	}
+	if m.packagesLoading {
+		return nil
+	}
+	m.packagesLoading = true
+	return tea.Batch(loadPackages, m.spinner.Tick)
+}
+
+// checkBatch sorts the asked-for packages: to install, already installed, unknown.
+// With nothing left to install, it says so and closes, so no one waits on it.
+func (m *Model) checkBatch() {
+	b := m.batch
+	byName := map[string]update.Found{}
+	for _, p := range m.packages {
+		if _, seen := byName[p.Name]; !seen || p.Installed {
+			byName[p.Name] = p
+		}
+	}
+	for _, n := range b.names {
+		p, ok := byName[n]
+		switch {
+		case !ok:
+			b.missing = append(b.missing, n)
+		case p.Installed:
+			b.already = append(b.already, n)
+		default:
+			b.install = append(b.install, p)
+		}
+	}
+	b.ready = true
+	if len(b.install) == 0 {
+		what := "nothing to install"
+		if len(b.already) > 0 {
+			what += ": already installed: " + strings.Join(b.already, ", ")
+		}
+		if len(b.missing) > 0 {
+			what += "; no repository has: " + strings.Join(b.missing, ", ")
+		}
+		m.batch, m.aiStarted = nil, false
+		m.record("AI", what)
+		m.notify(what, "tell the person")
+	}
+}
+
+func (m Model) batchKey(msg tea.KeyMsg) (Model, tea.Cmd) {
+	b := m.batch
+	switch msg.String() {
+	case "esc":
+		m.batch, m.aiStarted = nil, false
+		m.record("you", "said no to installing "+strings.Join(b.names, ", "))
+		m.notify("the person said no to installing "+strings.Join(b.names, ", "), "")
+	case "enter":
+		if !b.ready || len(b.install) == 0 {
+			return m, nil
+		}
+		var names []string
+		for _, p := range b.install {
+			names = append(names, p.Name)
+		}
+		m.installConfirmed = true
+		m.record("you", "agreed to install "+strings.Join(names, ", "))
+		return m, m.startPrivileged(installPrivileged(names))
+	}
+	return m, nil
+}
+
+func (m Model) batchView(width int) string {
+	b := m.batch
+	title := "Install"
+	if b.ready && len(b.install) > 1 {
+		title = fmt.Sprintf("Install %d packages", len(b.install))
+	}
+	lines := []string{titleStyle.Render(title), subtitleStyle.Width(width).Render("The AI asks to install these, in one go. zypper adds what they need; snapper takes a snapshot before and after."), ""}
+	if !b.ready {
+		return strings.Join(append(lines, keyStyle.Render(m.spinner.View())+helpStyle.Render(" reading the package list…")), "\n")
+	}
+	for _, p := range b.install {
+		lines = append(lines, ansi.Truncate(nameStyle.Render("• "+p.Name)+helpStyle.Render("  "+p.Summary), width, "…"))
+	}
+	if len(b.already) > 0 {
+		lines = append(lines, "", okStyle.Width(width).Render("✓ already installed, skipped: "+strings.Join(b.already, ", ")))
+	}
+	if len(b.missing) > 0 {
+		lines = append(lines, "", errorStyle.Width(width).Render("✗ no repository has these, skipped: "+strings.Join(b.missing, ", ")))
+	}
+	all := "it"
+	if len(b.install) > 1 {
+		all = fmt.Sprintf("all %d", len(b.install))
+	}
+	lines = append(lines, "", keyStyle.Render("enter")+valueStyle.Render(" to install "+all)+helpStyle.Render("    esc to say no"))
 	return strings.Join(lines, "\n")
 }
