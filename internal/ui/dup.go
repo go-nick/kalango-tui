@@ -123,6 +123,9 @@ func dupReport(msg dupDoneMsg, p *update.Preview, width int) string {
 		}
 		add(style.Width(width).Render(r.Note), "")
 	}
+	for _, n := range r.Notes {
+		add(updateStyle.Width(width).Render("• "+n), "")
+	}
 	if r.OK && (r.Reboot || (p != nil && p.NeedReboot)) && !strings.Contains(r.Note, "Restart") {
 		add(updateStyle.Width(width).Render("↻ Restart the computer to finish: the update brings a new kernel or core system parts."), "")
 	}

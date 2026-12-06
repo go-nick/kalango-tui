@@ -2,6 +2,7 @@ package update
 
 import (
 	"bytes"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"os"
@@ -21,6 +22,7 @@ type Result struct {
 	Note     string   // what the exit code means, in plain words; empty when all went well
 	Reboot   bool     // a restart is needed to finish
 	Problems []string // zypper's own error messages
+	Notes    []string // what zypper said at the end worth knowing, in plain words
 	Log      string   // the full output, kept on disk
 	Took     time.Duration
 }
@@ -103,6 +105,8 @@ func Dup(password, logDir string) (<-chan Event, string, error) {
 			if p, err := parse(data); err == nil {
 				r.Problems = p.Problems
 			}
+			notes, reboot := closingNotes(data)
+			r.Notes, r.Reboot = notes, r.Reboot || reboot
 		}
 		if msg := strings.TrimSpace(stderr.String()); msg != "" && !r.OK {
 			r.Problems = append(r.Problems, msg)
@@ -174,4 +178,53 @@ func (t *tail) Read(p []byte) (int, error) {
 		case <-time.After(200 * time.Millisecond):
 		}
 	}
+}
+
+var scriptErrRe = regexp.MustCompile(`Error from %[a-z]+\(([^)]+)\)`)
+
+// closingNotes reads what zypper says as information, though it matters: failed
+// package scripts, programs still using replaced files, a suggested restart.
+func closingNotes(data []byte) (notes []string, reboot bool) {
+	var doc struct {
+		Messages []struct {
+			Text string `xml:",chardata"`
+		} `xml:"message"`
+	}
+	xml.Unmarshal(data, &doc)
+	var scripts []string
+	seen := map[string]bool{}
+	stale := false
+	for _, m := range doc.Messages {
+		t := m.Text
+		switch {
+		case strings.Contains(t, "Reboot is suggested"):
+			reboot = true
+		case strings.Contains(t, "still use files and libraries deleted or updated"):
+			stale = true
+		default:
+			if s := scriptErrRe.FindStringSubmatch(t); s != nil {
+				name := pkgName(s[1])
+				if !seen[name] {
+					seen[name] = true
+					scripts = append(scripts, name)
+				}
+			}
+		}
+	}
+	if len(scripts) > 0 {
+		notes = append(notes, fmt.Sprintf("Some package scripts reported errors (%s). On a running system that's usually a service that couldn't be restarted mid-update: restarting the computer takes care of it. The log has the details.", strings.Join(scripts, ", ")))
+	}
+	if stale {
+		notes = append(notes, "Running programs still use files the update replaced: restart them, or the computer, to use the new versions.")
+	}
+	return notes, reboot
+}
+
+// pkgName drops the version and architecture: systemd-262.2-2.1.x86_64 is systemd.
+func pkgName(nvra string) string {
+	parts := strings.Split(nvra, "-")
+	if len(parts) > 2 {
+		return strings.Join(parts[:len(parts)-2], "-")
+	}
+	return nvra
 }

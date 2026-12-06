@@ -66,3 +66,17 @@ func TestWatchUpdateProgress(t *testing.T) {
 		t.Fatalf("steps %q", steps)
 	}
 }
+
+// From the dev laptop's first real update through kalango
+func TestClosingNotes(t *testing.T) {
+	log := `<stream>
+<message type="info">Error from %transfiletriggerpostun(systemd-262.2-2.1.x86_64)</message>
+<message type="info">Error from %transfiletriggerin(systemd-262.2-2.1.x86_64)</message>
+<message type="info">There are running programs which still use files and libraries deleted or updated by recent upgrades. They should be restarted to benefit from the latest updates. Run 'zypper ps -s' to list these programs.</message>
+<message type="info">Reboot is suggested to ensure that your system benefits from these updates.</message>
+</stream>`
+	notes, reboot := closingNotes([]byte(log))
+	if !reboot || len(notes) != 2 || !strings.Contains(notes[0], "(systemd)") || !strings.Contains(notes[1], "still use files") {
+		t.Fatalf("notes %q, reboot %v", notes, reboot)
+	}
+}
