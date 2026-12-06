@@ -80,6 +80,24 @@ type Event struct {
 // DryRun runs zypper dup --dry-run as root in the background and reports each step
 // zypper takes, then its answer. password may be empty when sudo remembers one.
 func DryRun(ctx context.Context, password string) <-chan Event {
+	return rootEvents(ctx, password, func(out []byte, stderr string, runErr error) Event {
+		p, err := parse(out)
+		if err != nil {
+			if stderr != "" {
+				err = fmt.Errorf("%v: %s", err, stderr)
+			} else if runErr != nil {
+				err = fmt.Errorf("%v (%v)", err, runErr)
+			}
+			return Event{Done: true, Err: err}
+		}
+		return Event{Done: true, Preview: p}
+	}, "dup", "--dry-run")
+}
+
+// rootEvents runs zypper as root in the background, reports each step it takes, and
+// ends with what finish makes of its whole output. password may be empty when sudo
+// remembers one.
+func rootEvents(ctx context.Context, password string, finish func(out []byte, stderr string, runErr error) Event, zypperArgs ...string) <-chan Event {
 	events := make(chan Event, 16)
 	go func() {
 		defer close(events)
@@ -87,7 +105,7 @@ func DryRun(ctx context.Context, password string) <-chan Event {
 		if password != "" {
 			args = []string{"-S", "-p", ""}
 		}
-		args = append(args, "zypper", "--non-interactive", "--xmlout", "dup", "--dry-run")
+		args = append(append(args, "zypper", "--non-interactive", "--xmlout"), zypperArgs...)
 		cmd := exec.CommandContext(ctx, "sudo", args...)
 		if password != "" {
 			cmd.Stdin = strings.NewReader(password + "\n")
@@ -108,18 +126,7 @@ func DryRun(ctx context.Context, password string) <-chan Event {
 		var all bytes.Buffer
 		watch(io.TeeReader(stdout, &all), events)
 		runErr := cmd.Wait()
-
-		p, err := parse(all.Bytes())
-		if err != nil {
-			if msg := strings.TrimSpace(stderr.String()); msg != "" {
-				err = fmt.Errorf("%v: %s", err, msg)
-			} else if runErr != nil {
-				err = fmt.Errorf("%v (%v)", err, runErr)
-			}
-			events <- Event{Done: true, Err: err}
-			return
-		}
-		events <- Event{Done: true, Preview: p}
+		events <- finish(all.Bytes(), strings.TrimSpace(stderr.String()), runErr)
 	}()
 	return events
 }
