@@ -73,6 +73,7 @@ type Event struct {
 	Percent int    // progress of that step, -1 when zypper doesn't say
 	Done    bool
 	Preview *Preview
+	Result  *Result // a real update's outcome
 	Err     error
 }
 
