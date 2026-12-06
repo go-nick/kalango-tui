@@ -350,9 +350,9 @@ func (m *Model) checkBatch() {
 		}
 	}
 	b.ready = true
-	// Unknown packages may only be newer than the package lists: the person can
-	// refresh and look again, so the list stays open for them
-	if len(b.missing) > 0 && (m.reposAt.IsZero() || time.Since(m.reposAt) > time.Hour) {
+	// Unknown packages may only be newer than the package lists, however recent:
+	// the list stays open, so the person can refresh and look again, or say no
+	if len(b.missing) > 0 {
 		return
 	}
 	if len(b.install) == 0 {

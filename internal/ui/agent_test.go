@@ -605,7 +605,7 @@ func TestAIInstallsSeveralWithOneEnter(t *testing.T) {
 	m.packages = []update.Found{{Name: "jetbrains-mono-fonts", Summary: "Typeface for developers"}, {Name: "fira-code-fonts"}, {Name: "hack-fonts", Installed: true}}
 	m.reposAt = time.Now() // fresh lists: unknown packages are just skipped
 	// Nothing left to install: the agent hears it at once, nothing waits
-	if _, r := ask(t, m, "install", map[string][]string{"packages": {"hack-fonts", "nope"}}); !strings.Contains(r.Error, "nothing to install") {
+	if _, r := ask(t, m, "install", map[string][]string{"packages": {"hack-fonts"}}); !strings.Contains(r.Error, "nothing to install") {
 		t.Fatalf("all skipped: %+v", r)
 	}
 	m, r := ask(t, m, "install", map[string][]string{"packages": {"jetbrains-mono-fonts", "fira-code-fonts", "hack-fonts", "nope"}})
@@ -646,14 +646,14 @@ func TestAIInstallWaitsForThePackageList(t *testing.T) {
 func TestRefreshFindsANewPackage(t *testing.T) {
 	m := fakeModel(t, aiDrive)
 	m.packages = []update.Found{{Name: "krohnkite"}}
-	m.reposAt = time.Now().Add(-3 * time.Hour)
+	m.reposAt = time.Now().Add(-10 * time.Minute) // however recent, the package may be newer
 	// The agent asks for a package newer than the lists: the list stays open for a refresh
 	m, r := ask(t, m, "install", map[string][]string{"packages": {"kalango-wallpapers"}})
 	if r.Error != "" || m.batch == nil {
 		t.Fatalf("install: %+v, batch %+v", r, m.batch)
 	}
 	v := plain(m.screen())
-	for _, want := range []string{"not in the package lists, skipped: kalango-wallpapers", "Package lists from 3 h ago", "ctrl+r to refresh and look again"} {
+	for _, want := range []string{"not in the package lists, skipped: kalango-wallpapers", "Package lists from 10 min ago", "ctrl+r to refresh and look again"} {
 		if !strings.Contains(v, want) {
 			t.Fatalf("screen misses %q:\n%s", want, v)
 		}
