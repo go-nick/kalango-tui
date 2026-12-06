@@ -16,6 +16,7 @@ import (
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/go-nick/kalango-tui/internal/control"
 	"github.com/go-nick/kalango-tui/internal/inventory"
@@ -112,6 +113,10 @@ type Model struct {
 	picker        *lockPicker     // keeping or releasing packages, from the report
 	locks         map[string]bool // packages zypper keeps as they are
 	lockNote      string          // the outcome of the last lock change
+	locksChanged  time.Time       // when kalango last changed a lock
+	planNote      string          // why the plan on screen can't run yet
+	dupPreview    *update.Preview // the dry run the running update installs
+	dupConfirmed  bool            // the person pressed enter on the update's summary
 	consent       bool            // an agent opened kalango and the person hasn't answered yet
 	all           bool
 	width         int
@@ -336,10 +341,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.lockNote = "couldn't change the lock: " + msg.err.Error()
 			m.notify("changing the lock on "+msg.name+" failed: "+msg.err.Error(), "tell the person what went wrong")
 		case msg.unlock:
+			m.locksChanged = time.Now()
 			m.lockNote = "released " + msg.name + ": updates may touch it again"
 			m.record(who, "released "+msg.name)
 			m.notify("released "+msg.name+": updates may touch it again", "")
 		default:
+			m.locksChanged = time.Now()
 			m.lockNote = "🔒 kept " + msg.name + ": zypper won't update or remove it. Press l to run the dry run again without that"
 			m.record(who, "locked "+msg.name)
 			m.notify("locked "+msg.name+": zypper won't update or remove it", "suggest running the dry run again to see the update without that")
@@ -387,8 +394,41 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nextEvent(m.running.events)
 		}
 		m.running.cancel()
+		r := m.running
 		m.running = nil
+		if r.dup {
+			return m.Update(dupDoneMsg{result: msg.event.Result, err: msg.event.Err, log: r.log})
+		}
 		return m.Update(dryRunMsg{preview: msg.event.Preview, err: msg.event.Err})
+
+	case dupDoneMsg:
+		who := "you"
+		if m.aiStarted {
+			who = "AI"
+		}
+		m.aiStarted = false
+		width, height := m.body()
+		vp := viewport.New(width, height)
+		m.reportText = dupReport(msg, m.dupPreview, width)
+		vp.SetContent(m.reportText)
+		m.report = &vp
+		m.lastPreview, m.dupPreview = nil, nil // installed, or changed: the next update needs a new dry run
+		var what string
+		switch {
+		case msg.err != nil:
+			what = "DUP couldn't start: " + msg.err.Error()
+		case msg.result.OK:
+			what = "finished DUP in " + msg.result.Took.Round(time.Second).String()
+			if msg.result.Reboot {
+				what += "; restart the computer to finish"
+			}
+		default:
+			what = "DUP didn't finish: " + msg.result.Note
+		}
+		m.record(who, what)
+		m.notify(what, "read kalango_state's report with the person; if it needs a restart, say so")
+		m.refreshing = true
+		return m, tea.Batch(load, loadLocks, m.spinner.Tick)
 
 	case dryRunMsg:
 		m.plan = nil
@@ -519,7 +559,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.password != nil {
 			switch msg.String() {
 			case "esc":
-				m.password, m.passErr, m.pending = nil, "", nil
+				m.password, m.passErr, m.pending, m.dupConfirmed = nil, "", nil, false
 				return m, nil
 			case "enter":
 				if m.password.Value() == "" {
@@ -533,9 +573,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			*m.password, cmd = m.password.Update(msg)
 			return m, cmd
 		}
-		// zypper is working: only cancelling
+		// zypper is working: the dry run can be cancelled, a real update can't
 		if m.running != nil {
-			if msg.String() == "esc" {
+			if msg.String() == "esc" && !m.running.dup {
 				m.running.cancel()
 			}
 			return m, nil
@@ -555,6 +595,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.record("you", "ran DUP --dry-run again")
 				cmd := m.run(preview)
 				return m, cmd
+			case msg.String() == "u" && m.lastPreview != nil:
+				m.report, m.reportErr, m.lockNote, m.planNote = nil, "", "", ""
+				a := updateAll
+				m.plan = &a
+				return m, nil
 			case msg.String() == "esc":
 				m.report, m.reportErr, m.lockNote = nil, "", ""
 			case key.Matches(msg, keys.quit):
@@ -568,14 +613,28 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.plan != nil {
 			switch {
+			case msg.String() == "l" && m.plan.key == updateAll.key:
+				m.plan, m.planNote = nil, ""
+				m.record("you", "started DUP --dry-run")
+				cmd := m.run(preview)
+				return m, cmd
 			case msg.String() == "enter" && m.plan.live:
+				if m.plan.key == updateAll.key {
+					if why := m.updateBlocked(); why != "" {
+						m.planNote = why
+						return m, nil
+					}
+				}
 				m.aiStarted = false
 				m.record("you", "started "+m.plan.label)
+				if m.plan.key == updateAll.key {
+					m.dupConfirmed = true
+				}
 				m.notify("the person started "+m.plan.label, "wait for it to finish; you'll get an event")
 				cmd := m.run(*m.plan)
 				return m, cmd
 			case key.Matches(msg, keys.back):
-				m.plan = nil
+				m.plan, m.planNote, m.aiStarted = nil, "", false
 			case key.Matches(msg, keys.quit):
 				return m, tea.Quit
 			}
@@ -819,10 +878,12 @@ func (m Model) planView(a action, width int) string {
 	for i, s := range a.steps {
 		steps = append(steps, lipgloss.JoinHorizontal(lipgloss.Top, keyStyle.Width(3).Render(fmt.Sprintf("%d.", i+1)), valueStyle.Width(width-3).Render(s)))
 	}
-	return strings.Join([]string{
-		titleStyle.Render(a.label),
-		subtitleStyle.Width(width).Render(a.explain),
-		"",
+	var summary []string
+	if a.key == updateAll.key {
+		summary = append(m.updateSummary(width), "")
+	}
+	lines := append([]string{titleStyle.Render(a.label), subtitleStyle.Width(width).Render(a.explain), ""}, summary...)
+	lines = append(lines,
 		labelStyle.Width(width).Render("What will happen"),
 		strings.Join(steps, "\n"),
 		"",
@@ -830,7 +891,8 @@ func (m Model) planView(a action, width int) string {
 		valueStyle.Width(width).Render(a.undo),
 		"",
 		m.planFooter(a, width),
-	}, "\n")
+	)
+	return strings.Join(lines, "\n")
 }
 
 func (m Model) subTabs() string {
@@ -950,12 +1012,20 @@ func (m Model) footer() string {
 		parts = []string{k("d", "let it drive"), k("w", "let it watch"), k("n", "keep it off")}
 	} else if m.chat.focused && m.password == nil {
 		parts = []string{k("enter", "send"), k("/done", "end the chat"), k("esc", "back to kalango")}
+	} else if m.running != nil && m.running.dup {
+		parts = []string{helpStyle.Render("installing: it can't be stopped halfway, and keeps going if this terminal closes")}
 	} else if m.running != nil {
 		parts = []string{k("esc", "cancel")}
 	} else if m.password != nil {
 		parts = []string{k("enter", "check the password"), k("esc", "cancel")}
 	} else if m.report != nil {
-		parts = []string{k("↑↓ pgup pgdn", "scroll"), k("k", "keep or release packages"), k("l", "run it again"), k("esc", "close"), k("q", "quit")}
+		parts = []string{k("↑↓ pgup pgdn", "scroll"), k("k", "keep or release packages"), k("l", "run the dry run again")}
+		if m.lastPreview != nil {
+			parts = append(parts, k("u", "update"))
+		}
+		parts = append(parts, k("esc", "close"), k("q", "quit"))
+	} else if m.plan != nil && m.plan.key == updateAll.key {
+		parts = []string{k("enter", "update"), k("l", "run the dry run again"), k("esc", "go back"), k("q", "quit")}
 	} else if m.plan != nil && m.plan.live {
 		parts = []string{k("enter", "run it"), k("esc", "go back"), k("q", "quit")}
 	} else if m.plan != nil {
@@ -1053,6 +1123,15 @@ func plural(n int, word string) string {
 }
 
 func (m Model) planFooter(a action, width int) string {
+	if a.key == updateAll.key && m.planNote != "" {
+		return errorStyle.Width(width).Render(m.planNote) + "\n\n" + helpStyle.Render("l to run the dry run · esc to go back")
+	}
+	if a.key == updateAll.key && m.aiStarted {
+		return updateStyle.Render("The AI asks to install this update. ") + keyStyle.Render("enter") + valueStyle.Render(" to go ahead") + helpStyle.Render("    esc to say no")
+	}
+	if a.key == updateAll.key {
+		return keyStyle.Render("enter") + valueStyle.Render(" to update") + helpStyle.Render("    l to run the dry run again    esc to go back")
+	}
 	if a.live {
 		return keyStyle.Render("enter") + valueStyle.Render(" to run it") + helpStyle.Render("    esc to go back")
 	}
@@ -1078,6 +1157,9 @@ type dryRunEventMsg struct{ event update.Event }
 
 // running is a live action in progress: what zypper is doing right now.
 type running struct {
+	label   string
+	dup     bool   // the real update: can't be cancelled
+	log     string // where the real update's output is kept
 	step    string
 	percent int
 	started time.Time
@@ -1088,10 +1170,17 @@ type running struct {
 // run starts a live action. kalango first checks whether sudo needs the password,
 // so it asks only when it has to, in its own screen.
 func (m *Model) run(a action) tea.Cmd {
-	if a.key != preview.key {
-		return nil
+	switch a.key {
+	case preview.key:
+		return m.startPrivileged(dryRunPrivileged)
+	case updateAll.key:
+		if why := m.updateBlocked(); why != "" {
+			m.planNote = why
+			return nil
+		}
+		return m.startPrivileged(dupPrivileged)
 	}
-	return m.startPrivileged(dryRunPrivileged)
+	return nil
 }
 
 // applyLocks marks locked packages, so lists and details show it.
@@ -1119,7 +1208,7 @@ func checkPassword(password string) tea.Cmd {
 func (m *Model) startDryRun(password string) tea.Cmd {
 	ctx, cancel := context.WithCancel(context.Background())
 	events := update.DryRun(ctx, password)
-	m.running = &running{step: "Starting zypper", percent: -1, started: time.Now(), events: events, cancel: cancel}
+	m.running = &running{label: "DUP --dry-run", step: "Starting zypper", percent: -1, started: time.Now(), events: events, cancel: cancel}
 	m.plan, m.password = nil, nil
 	return tea.Batch(nextEvent(events), m.spinner.Tick)
 }
@@ -1144,12 +1233,17 @@ func (m Model) passwordView(width int) string {
 		titleStyle.Render(p.label),
 		subtitleStyle.Width(width).Render(p.explain),
 		"",
+	}
+	if p.dup {
+		lines = append(append(lines, m.updateSummary(width)...), "")
+	}
+	lines = append(lines, []string{
 		valueStyle.Width(width).Render("zypper needs root for this. openSUSE asks for the root password, not yours."),
 		helpStyle.Width(width).Render("kalango hands it to sudo once, and doesn't keep or write it anywhere."),
 		"",
 		labelStyle.Width(width).Render("Root password"),
 		m.password.View(),
-	}
+	}...)
 	switch {
 	case m.passErr == "checking…":
 		lines = append(lines, "", keyStyle.Render(m.spinner.View())+helpStyle.Render(" checking with sudo…"))
@@ -1162,10 +1256,26 @@ func (m Model) passwordView(width int) string {
 // runningView shows what zypper is doing, so waiting never looks like hanging.
 func (m Model) runningView(width int) string {
 	r := m.running
-	step := valueStyle.Render(r.step)
+	// One line, always: zypper's steps change length many times a second, and a
+	// wrapping line makes the screen jump
+	step := valueStyle.Render(ansi.Truncate(r.step, max(width-4, 10), "…"))
 	if r.percent >= 0 {
 		bar := progressBar(r.percent, min(30, width-10))
 		step += "\n" + bar + helpStyle.Render(fmt.Sprintf(" %d%%", r.percent))
+	} else {
+		step += "\n" // keep the bar's line, so nothing below jumps
+	}
+	if r.dup {
+		return strings.Join([]string{
+			titleStyle.Render("DUP"),
+			subtitleStyle.Width(width).Render("Installing the update. snapper took a snapshot first."),
+			"",
+			keyStyle.Render(m.spinner.View()) + " " + step,
+			"",
+			helpStyle.Render(time.Since(r.started).Truncate(time.Second).String() + " so far"),
+			helpStyle.Width(width).Render("It keeps going even if this terminal closes."),
+			helpStyle.Render(ansi.Truncate("zypper's log: "+r.log, width, "…")),
+		}, "\n")
 	}
 	return strings.Join([]string{
 		titleStyle.Render("DUP --dry-run"),

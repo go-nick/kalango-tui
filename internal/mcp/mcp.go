@@ -59,7 +59,7 @@ type (
 		Package string `json:"package" jsonschema:"exact package name, for example MozillaFirefox"`
 	}
 	runInput struct {
-		Action string `json:"action" jsonschema:"dry-run: asks zypper what an update would change. The only action available so far"`
+		Action string `json:"action" jsonschema:"dry-run asks zypper what an update would change; update installs it"`
 	}
 	reportInput struct {
 		Upgrades bool `json:"upgrades,omitempty" jsonschema:"also list every package to upgrade; long"`
@@ -94,7 +94,7 @@ func register(s *mcp.Server, socket string) {
 		Description: "Open the section a package belongs to and select it, so its details show on the person's screen.",
 		Annotations: drives}, "select", func(in selectInput) any { return in })
 	add(s, socket, &mcp.Tool{Name: "kalango_run", Title: "Run an action",
-		Description: "Start a kalango action on the person's screen. dry-run asks zypper what an update would change and installs nothing; it needs the root password, which only the person can type in kalango. Then poll kalango_state.",
+		Description: "Start a kalango action on the person's screen. dry-run asks zypper what an update would change and installs nothing. update installs exactly what the latest dry run showed; it refuses without a recent dry run, and only start it when the person asked to update, after going through the watch-out with them. Both may need the root password, which only the person can type. update also waits for the person to press enter on its summary in kalango: that is their go-ahead, never yours. Then poll kalango_state, or wait for the event in kalango_listen; an update takes a while and can't be stopped halfway.",
 		Annotations: drives}, "run", func(in runInput) any { return in })
 	add(s, socket, &mcp.Tool{Name: "kalango_refresh", Title: "Read the lists again",
 		Description: "Make kalango read what's installed again, for example after the person installed something.",
