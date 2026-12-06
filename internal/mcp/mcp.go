@@ -8,6 +8,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"syscall"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -21,7 +26,9 @@ Rules:
 - The person decides what you may do, with m in kalango: off, watching (read only) or driving. If a tool says access is off or watch-only, ask the person to press m; don't work around it.
 - You can never type, receive or see a password. Privileged actions, such as the dry run, stop at kalango's password screen for the person. While kalango_state says screen "password", wait and tell the person what to do.
 - Actions take time: after kalango_run, poll kalango_state until screen is "report", then read it with kalango_report.
-- Explain what you're doing in plain words; the person sees each action in kalango's header and in History.`
+- Explain what you're doing in plain words; the person sees each action on kalango's screen and in History.
+
+Talking: if the person wants to work through something in kalango, open it with kalango_launch, which asks them first what you may do. Then talk with kalango_say, and wait for their replies with kalango_listen; call it again while it says "still waiting". When it says "closed", the person ended the chat: continue in your own session.`
 
 // Serve runs the MCP server on stdin and stdout until the client hangs up.
 func Serve(ctx context.Context) error {
@@ -46,6 +53,9 @@ type (
 	}
 	runInput struct {
 		Action string `json:"action" jsonschema:"dry-run: asks zypper what an update would change. The only action available so far"`
+	}
+	sayInput struct {
+		Text string `json:"text" jsonschema:"your message to the person, in plain words"`
 	}
 )
 
@@ -78,6 +88,61 @@ func register(s *mcp.Server, socket string) {
 	add(s, socket, &mcp.Tool{Name: "kalango_close", Title: "Close the open page",
 		Description: "Close an open plan or report, back to the section. It can't close the person's password screen.",
 		Annotations: drives}, "close", func(noInput) any { return nil })
+	add(s, socket, &mcp.Tool{Name: "kalango_say", Title: "Talk to the person",
+		Description: "Show a message to the person in kalango's chat. Then wait for their reply with kalango_listen.",
+		Annotations: drives}, "say", func(in sayInput) any { return in })
+	mcp.AddTool(s, &mcp.Tool{Name: "kalango_listen", Title: "Wait for the person's reply",
+		Description: "Wait for the person to reply in kalango's chat. Returns status \"replied\" with their messages, \"still waiting\" after about a minute (call it again), or \"closed\" when they ended the chat.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}}, func(ctx context.Context, req *mcp.CallToolRequest, _ noInput) (*mcp.CallToolResult, any, error) {
+		return result(callWait(socket, "listen", nil, 60*time.Second))
+	})
+	mcp.AddTool(s, &mcp.Tool{Name: "kalango_launch", Title: "Open kalango for the person",
+		Description: "Open kalango in a terminal window on the person's screen. It first asks them whether you may drive, watch or nothing. Does nothing if kalango is already open.",
+		Annotations: drives}, func(ctx context.Context, req *mcp.CallToolRequest, _ noInput) (*mcp.CallToolResult, any, error) {
+		return result(launch(socket))
+	})
+}
+
+func result(out json.RawMessage, err error) (*mcp.CallToolResult, any, error) {
+	if err != nil {
+		return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: err.Error()}}}, nil, nil
+	}
+	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(out)}}}, nil, nil
+}
+
+// launch opens kalango --ask-ai in a terminal window, unless it's already open.
+func launch(socket string) (json.RawMessage, error) {
+	if c, err := control.Dial(socket); err == nil {
+		c.Close()
+		return json.RawMessage(`{"status":"kalango is already open; use kalango_state"}`), nil
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	terminal := os.Getenv("TERMINAL")
+	if terminal == "" {
+		terminal = "konsole"
+	}
+	if _, err := exec.LookPath(terminal); err != nil {
+		return nil, fmt.Errorf("no terminal to open kalango in (%s); ask the person to run 'kalango --ask-ai'", terminal)
+	}
+	cmd := exec.Command(terminal, "-e", self, "--ask-ai")
+	// Its own session, so it outlives this MCP server
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	go cmd.Wait()
+	// Wait for the socket, so the next tool call finds kalango
+	for range 50 {
+		time.Sleep(200 * time.Millisecond)
+		if c, err := control.Dial(socket); err == nil {
+			c.Close()
+			return json.RawMessage(`{"status":"opened","next":"kalango asks the person what you may do; poll kalango_state until screen isn't \"consent\""}`), nil
+		}
+	}
+	return nil, fmt.Errorf("kalango didn't start in time; ask the person to run 'kalango --ask-ai'")
 }
 
 // add registers a tool that forwards to one socket method. Errors from kalango,
@@ -95,12 +160,16 @@ func add[In any](s *mcp.Server, socket string, tool *mcp.Tool, method string, pa
 // call opens the socket for one request, so a kalango opened or reopened later is
 // found without restarting the agent.
 func call(socket, method string, params any) (json.RawMessage, error) {
+	return callWait(socket, method, params, 30*time.Second)
+}
+
+func callWait(socket, method string, params any, wait time.Duration) (json.RawMessage, error) {
 	c, err := control.Dial(socket)
 	if err != nil {
 		return nil, err
 	}
 	defer c.Close()
-	out, err := c.Call(method, params)
+	out, err := c.CallTimeout(method, params, wait)
 	if errors.Is(err, control.ErrNotRunning) {
 		return nil, control.ErrNotRunning
 	}
