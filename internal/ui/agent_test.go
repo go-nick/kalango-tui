@@ -603,6 +603,7 @@ func TestAIInstallsSeveralWithOneEnter(t *testing.T) {
 	}
 	m.ai = aiDrive
 	m.packages = []update.Found{{Name: "jetbrains-mono-fonts", Summary: "Typeface for developers"}, {Name: "fira-code-fonts"}, {Name: "hack-fonts", Installed: true}}
+	m.reposAt = time.Now() // fresh lists: unknown packages are just skipped
 	// Nothing left to install: the agent hears it at once, nothing waits
 	if _, r := ask(t, m, "install", map[string][]string{"packages": {"hack-fonts", "nope"}}); !strings.Contains(r.Error, "nothing to install") {
 		t.Fatalf("all skipped: %+v", r)
@@ -612,7 +613,7 @@ func TestAIInstallsSeveralWithOneEnter(t *testing.T) {
 		t.Fatalf("install: %+v, batch %+v", r, m.batch)
 	}
 	v := plain(m.screen())
-	for _, want := range []string{"Install 2 packages", "jetbrains-mono-fonts  Typeface for developers", "already installed, skipped: hack-fonts", "no repository has these, skipped: nope", "enter to install all 2"} {
+	for _, want := range []string{"Install 2 packages", "jetbrains-mono-fonts  Typeface for developers", "already installed, skipped: hack-fonts", "not in the package lists, skipped: nope", "enter to install all 2"} {
 		if !strings.Contains(v, want) {
 			t.Fatalf("screen misses %q:\n%s", want, v)
 		}
@@ -639,5 +640,55 @@ func TestAIInstallWaitsForThePackageList(t *testing.T) {
 	// Already installed: closed, and a listening agent is told
 	if m = mm.(Model); m.batch != nil || len(m.chat.events) == 0 || !strings.Contains(m.chat.events[len(m.chat.events)-1].What, "already installed: krohnkite") {
 		t.Fatalf("batch %+v, events %+v", m.batch, m.chat.events)
+	}
+}
+
+func TestRefreshFindsANewPackage(t *testing.T) {
+	m := fakeModel(t, aiDrive)
+	m.packages = []update.Found{{Name: "krohnkite"}}
+	m.reposAt = time.Now().Add(-3 * time.Hour)
+	// The agent asks for a package newer than the lists: the list stays open for a refresh
+	m, r := ask(t, m, "install", map[string][]string{"packages": {"kalango-wallpapers"}})
+	if r.Error != "" || m.batch == nil {
+		t.Fatalf("install: %+v, batch %+v", r, m.batch)
+	}
+	v := plain(m.screen())
+	for _, want := range []string{"not in the package lists, skipped: kalango-wallpapers", "Package lists from 3 h ago", "ctrl+r to refresh and look again"} {
+		if !strings.Contains(v, want) {
+			t.Fatalf("screen misses %q:\n%s", want, v)
+		}
+	}
+	var mm tea.Model = m
+	mm, _ = mm.Update(tea.KeyMsg{Type: tea.KeyCtrlR})
+	if m = mm.(Model); m.pending == nil || !m.pending.refresh {
+		t.Fatalf("ctrl+r: %+v", m.pending)
+	}
+	mm, _ = mm.Update(sudoCheckedMsg{needsPassword: true})
+	if !strings.Contains(plain(mm.(Model).screen()), "Refresh repositories") {
+		t.Fatal("the password screen doesn't say what it's for")
+	}
+	// Refreshed: the list is read again, and now the package is there
+	m = mm.(Model)
+	m.password = nil
+	m.running = &running{refresh: true, cancel: func() {}}
+	mm = m
+	mm, _ = mm.Update(dryRunEventMsg{update.Event{Done: true}})
+	if m = mm.(Model); m.packages != nil || m.batch == nil || m.batch.ready || !m.packagesLoading {
+		t.Fatalf("after refresh: packages %v, batch %+v", m.packages, m.batch)
+	}
+	mm, _ = mm.Update(reposAgeMsg{at: time.Now()})
+	mm, _ = mm.Update(packagesMsg{all: []update.Found{{Name: "kalango-wallpapers", Summary: "Wallpapers of kalango"}}})
+	if v := plain(mm.(Model).screen()); !strings.Contains(v, "kalango-wallpapers  Wallpapers of kalango") || !strings.Contains(v, "enter to install it") {
+		t.Fatalf("after refresh:\n%s", v)
+	}
+}
+
+func TestSearchSaysHowOldTheListsAre(t *testing.T) {
+	m := fakeModel(t, aiOff)
+	m.packages = []update.Found{{Name: "krohnkite"}}
+	m.openFinder("")
+	m.reposAt = time.Now().Add(-50 * time.Hour)
+	if v := plain(m.screen()); !strings.Contains(v, "Package lists from 2 days ago · ctrl+r to refresh: newer packages may be missing") {
+		t.Fatalf("screen:\n%s", v)
 	}
 }

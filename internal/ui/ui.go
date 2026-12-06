@@ -121,8 +121,9 @@ type Model struct {
 	installConfirmed bool            // the person pressed enter on the package to install
 	packages         []update.Found  // every package the repositories offer, read once for the search
 	packagesLoading  bool
-	batch            *batch // packages an agent asks to install, waiting for the person
-	consent          bool   // an agent opened kalango and the person hasn't answered yet
+	batch            *batch    // packages an agent asks to install, waiting for the person
+	reposAt          time.Time // when zypper last downloaded the package lists
+	consent          bool      // an agent opened kalango and the person hasn't answered yet
 	all              bool
 	width            int
 	height           int
@@ -404,6 +405,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if r.dup {
 			return m.Update(dupDoneMsg{result: msg.event.Result, err: msg.event.Err, log: r.log})
 		}
+		if r.refresh {
+			return m, m.afterRefresh(msg.event.Err)
+		}
 		if len(r.install) > 0 {
 			return m.Update(installDoneMsg{names: r.install, result: msg.event.Result, err: msg.event.Err, log: r.log})
 		}
@@ -435,6 +439,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return m, m.pick(r)
 				}
 			}
+		}
+		return m, nil
+
+	case reposAgeMsg:
+		if msg.err == nil {
+			m.reposAt = msg.at
 		}
 		return m, nil
 
@@ -1113,11 +1123,11 @@ func (m Model) footer() string {
 	} else if m.password != nil {
 		parts = []string{k("enter", "check the password"), k("esc", "cancel")}
 	} else if m.batch != nil {
-		parts = []string{k("enter", "install"), k("esc", "say no")}
+		parts = []string{k("enter", "install"), k("ctrl+r", "refresh the package lists"), k("esc", "say no")}
 	} else if f := m.finder; f != nil && f.picked != nil {
 		parts = []string{k("enter", "install"), k("esc", "back to the results")}
 	} else if f != nil {
-		parts = []string{helpStyle.Render("type to search"), k("↑↓", "choose"), k("enter", "look at it"), k("esc", "close")}
+		parts = []string{helpStyle.Render("type to search"), k("↑↓", "choose"), k("enter", "look at it"), k("ctrl+r", "refresh"), k("esc", "close")}
 	} else if m.report != nil {
 		parts = []string{k("↑↓ pgup pgdn", "scroll"), k("k", "keep or release packages"), k("l", "run the dry run again")}
 		if m.lastPreview != nil {
@@ -1258,6 +1268,7 @@ type dryRunEventMsg struct{ event update.Event }
 // running is a live action in progress: what zypper is doing right now.
 type running struct {
 	install []string // the packages being installed
+	refresh bool     // downloading the package lists
 	label   string
 	dup     bool   // the real update: can't be cancelled
 	log     string // where the real update's output is kept
