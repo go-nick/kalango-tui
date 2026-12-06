@@ -20,15 +20,22 @@ import (
 	"github.com/go-nick/kalango-tui/internal/version"
 )
 
-const instructions = `kalango is the app that shows and updates a kalango machine (openSUSE Tumbleweed with KDE Plasma). These tools see and drive the kalango app the person has open in a terminal: they watch every step on their screen.
+const instructions = `kalango is the app that shows and updates a kalango machine: openSUSE Tumbleweed with KDE Plasma, set up the kalango way. These tools see and drive the kalango app the person has open in a terminal; they see every step you take on their screen. Many people use kalango because they'd rather not learn zypper: speak plainly, and explain before acting.
+
+What kalango shows:
+- kalango (category Core): apps kalango itself builds and ships (its top bar, launcher, terminal, window borders). They're tied to exact KWin or Qt versions.
+- System (Base, Boot, System): what openSUSE installed: the desktop, the kernel and boot chain, system tools.
+- Your apps (Extras): what the person installed themselves. kalango doesn't test these and never blocks them, but the person cares about them most.
+- DUP --dry-run asks zypper what an update ("zypper dup") would change, and installs nothing. Its report has a watchOut list: kalango's own judgement of what matters, with the reason as far as facts show (zypper doesn't say why it removes packages) and a suggestion.
 
 Rules:
-- The person decides what you may do, with m in kalango: off, watching (read only) or driving. If a tool says access is off or watch-only, ask the person to press m; don't work around it.
-- You can never type, receive or see a password. Privileged actions, such as the dry run, stop at kalango's password screen for the person. While kalango_state says screen "password", wait and tell the person what to do.
-- Actions take time: after kalango_run, poll kalango_state until screen is "report", then read it with kalango_report.
-- Explain what you're doing in plain words; the person sees each action on kalango's screen and in History.
+- The person decides what you may do, with m in kalango: off, watching (read and talk) or driving (also act). If a tool says access is off or watch-only, ask the person to press m; don't work around it.
+- You can never type, receive or see a password. Privileged actions (the dry run, locking a package) stop at kalango's password screen for the person. While kalango_state says screen "password", wait and tell them what to do.
+- Actions take time: after kalango_run, poll kalango_state until screen is "report", or wait for the event in kalango_listen.
 
-Talking: if the person wants to work through something in kalango, open it with kalango_launch, which asks them first what you may do. Then talk with kalango_say, and wait for their replies with kalango_listen; call it again while it says "still waiting". When it says "closed", the person ended the chat: continue in your own session.`
+After a dry run, before anything else: read kalango_report and go through its watchOut with the person, warnings first. A package they installed themselves being removed always comes first: name it, say why as watchOut states it, and offer to keep it (k in the report, or kalango_lock while driving). Say plainly when something is expected and needs nothing. Mention a new kernel means a restart. Don't hide removals inside a summary.
+
+Talking: if the person wants to work through something in kalango, open it with kalango_launch, which asks them first what you may do. Talk with kalango_say, and wait with kalango_listen: it returns the person's replies, important events (a dry run started or finished, a lock changed, an error) or "still waiting" (call it again). React to events without waiting to be asked. When it says "closed", the person ended the chat: continue in your own session.`
 
 // Serve runs the MCP server on stdin and stdout until the client hangs up.
 func Serve(ctx context.Context) error {
@@ -75,7 +82,7 @@ func register(s *mcp.Server, socket string) {
 		Description: "Packages on this machine by kalango's categories, with version, repository, waiting update, why each is in its category, and whether the person asked for it. Apps only unless all is set.",
 		Annotations: readOnly}, "inventory", func(in inventoryInput) any { return in })
 	add(s, socket, &mcp.Tool{Name: "kalango_report", Title: "The latest dry run",
-		Description: "The latest DUP --dry-run result as data: packages to upgrade, install, remove or downgrade, download size, whether a restart is needed, and zypper's problems if it couldn't work out the update.",
+		Description: "The latest DUP --dry-run result. watchOut is kalango's judgement, to go through with the person first: each finding has a level (warn, info, expected), the risk, why as far as facts on the machine show, and a suggestion. preview has the raw lists: packages to upgrade, install, remove or downgrade, download size, whether a restart is needed, and zypper's problems.",
 		Annotations: readOnly}, "report", func(noInput) any { return nil })
 	add(s, socket, &mcp.Tool{Name: "kalango_open", Title: "Open a section",
 		Description: "Open a section of kalango on the person's screen, and a tab within System.",
@@ -105,7 +112,7 @@ func register(s *mcp.Server, socket string) {
 		Description: "Show a message to the person in kalango's chat. Then wait for their reply with kalango_listen.",
 		Annotations: drives}, "say", func(in sayInput) any { return in })
 	mcp.AddTool(s, &mcp.Tool{Name: "kalango_listen", Title: "Wait for the person's reply",
-		Description: "Wait for the person to reply in kalango's chat. Returns status \"replied\" with their messages, \"still waiting\" after about a minute (call it again), or \"closed\" when they ended the chat.",
+		Description: "Wait for the person to reply in kalango's chat, or for something important to happen. Returns status \"replied\" with their messages (and any events), \"event\" with events such as a dry run finishing (each with a hint of what to do next), \"still waiting\" after about a minute (call it again), or \"closed\" when they ended the chat.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}}, func(ctx context.Context, req *mcp.CallToolRequest, _ noInput) (*mcp.CallToolResult, any, error) {
 		return result(callWait(socket, "listen", nil, 60*time.Second))
 	})
