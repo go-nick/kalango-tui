@@ -415,6 +415,13 @@ func (m Model) handleControl(req control.Request) (Model, tea.Cmd, control.Respo
 		m.closeScreens()
 		m.plan = act
 		m.aiStarted = true
+		if act.key == updateAll.key {
+			// Installing needs the person's own go-ahead: sudo may remember the
+			// password, so it can't be the only one
+			m.record("AI", "asked to update: waiting for your enter")
+			mm, _, r := ok(map[string]string{"waiting": "DUP", "next": "kalango shows the person the update's summary; it starts only when they press enter there, and may ask for the root password. Wait for the event in kalango_listen, or poll kalango_state."})
+			return mm, nil, r
+		}
 		m.record("AI", "started "+act.label)
 		cmd := m.run(*act)
 		mm, _, r := ok(map[string]string{"started": act.label, "next": "If sudo needs it, kalango now asks the person at the computer for the root password. Poll state until screen is \"report\"."})

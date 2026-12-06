@@ -71,10 +71,17 @@ func (m *Model) startPrivileged(p privileged) tea.Cmd {
 func (m *Model) runPending(password string) tea.Cmd {
 	p := m.pending
 	m.pending = nil
-	if p == nil || p.isDryRun() {
+	if p == nil { // nothing was asked for
+		return nil
+	}
+	if p.isDryRun() {
 		return m.startDryRun(password)
 	}
 	if p.dup {
+		if !m.dupConfirmed { // never without the person's enter on the summary
+			return nil
+		}
+		m.dupConfirmed = false
 		return m.startDup(password)
 	}
 	m.plan, m.password, m.picker = nil, nil, nil

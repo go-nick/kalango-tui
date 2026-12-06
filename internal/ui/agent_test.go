@@ -477,11 +477,22 @@ func TestUpdateOnlyAfterAFreshDryRun(t *testing.T) {
 	}
 	m.lastPreviewAt = time.Now()
 	m, r := ask(t, m, "run", map[string]string{"action": "update"})
-	if r.Error != "" || m.pending == nil || !m.pending.dup {
-		t.Fatalf("update not started: %+v, pending %+v", r, m.pending)
+	if r.Error != "" || m.pending != nil || m.plan == nil || m.plan.key != updateAll.key {
+		t.Fatalf("the AI's update didn't wait for the person: %+v, pending %+v", r, m.pending)
+	}
+	if v := plain(m.screen()); !strings.Contains(v, "The AI asks to install this update") {
+		t.Fatalf("plan:\n%s", v)
+	}
+	// Even when sudo remembers the password, nothing starts before the person's enter
+	var mm tea.Model = m
+	if mm, _ = mm.Update(sudoCheckedMsg{needsPassword: false}); mm.(Model).running != nil {
+		t.Fatal("the update started without the person's enter")
+	}
+	mm, _ = mm.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if m = mm.(Model); m.pending == nil || !m.pending.dup || !m.dupConfirmed {
+		t.Fatalf("enter didn't start it: %+v", m.pending)
 	}
 	// The password screen shows what the person agrees to, warnings included
-	var mm tea.Model = m
 	mm, _ = mm.Update(sudoCheckedMsg{needsPassword: true})
 	v := plain(mm.(Model).screen())
 	for _, want := range []string{"DUP", "1 change", "✗ gh · removes an app you installed yourself"} {
