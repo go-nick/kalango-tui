@@ -204,8 +204,10 @@ func zypperXML(ctx context.Context, args ...string) ([]byte, error) {
 // the update: safe from interruption, logged, snapshots by snapper. zypper works
 // out the dependencies; if it can't install without changing other packages, it
 // stops and changes nothing.
-func Install(password, logDir, name string) (<-chan Event, string, error) {
-	return runRoot(password, logDir, "install", explainInstall, "install", "--auto-agree-with-licenses", "--", name)
+//
+// Several packages go in one transaction: all of them, or none.
+func Install(password, logDir string, names ...string) (<-chan Event, string, error) {
+	return runRoot(password, logDir, "install", explainInstall, append([]string{"install", "--auto-agree-with-licenses", "--"}, names...)...)
 }
 
 func explainInstall(code int) Result {
