@@ -170,3 +170,111 @@ func TestAIActionsAreLogged(t *testing.T) {
 		t.Fatalf("log %+v", log)
 	}
 }
+
+func listenMsg(id int) (ControlMsg, chan control.Response) {
+	reply := make(chan control.Response, 1)
+	return ControlMsg{Req: control.Request{ID: id, Method: "listen"}, Reply: reply}, reply
+}
+
+func typeAndSend(t *testing.T, m Model, text string) Model {
+	t.Helper()
+	var mm tea.Model = m
+	for _, r := range text {
+		mm, _ = mm.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	mm, _ = mm.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	return mm.(Model)
+}
+
+func TestChatSayAndListen(t *testing.T) {
+	m := fakeModel(t, aiWatch) // talking only needs watch
+	m, r := ask(t, m, "say", map[string]string{"text": "Shall we look at the update together?"})
+	if r.Error != "" || !m.chat.visible || !m.chat.focused {
+		t.Fatalf("say: %+v, visible %v focused %v", r, m.chat.visible, m.chat.focused)
+	}
+	// The agent listens before the person answers: it waits
+	msg, reply := listenMsg(7)
+	var mm tea.Model = m
+	mm, _ = mm.Update(msg)
+	select {
+	case <-reply:
+		t.Fatal("listen answered before the person replied")
+	default:
+	}
+	// The person answers: the waiting agent gets it
+	m = typeAndSend(t, mm.(Model), "yes, go")
+	got := <-reply
+	if got.ID != 7 || !strings.Contains(string(got.Result), `"status":"replied"`) || !strings.Contains(string(got.Result), "yes, go") {
+		t.Fatalf("reply %s", got.Result)
+	}
+	if !strings.Contains(plain(m.chatView(80)), "yes, go") {
+		t.Fatal("the person's reply isn't shown in the chat")
+	}
+}
+
+func TestChatReplyKeptWhenNobodyListens(t *testing.T) {
+	m := fakeModel(t, aiWatch)
+	m, _ = ask(t, m, "say", map[string]string{"text": "Hi"})
+	m = typeAndSend(t, m, "first")
+	m = typeAndSend(t, m, "second")
+	msg, reply := listenMsg(1)
+	var mm tea.Model = m
+	mm, _ = mm.Update(msg)
+	got := <-reply
+	if !strings.Contains(string(got.Result), "first") || !strings.Contains(string(got.Result), "second") {
+		t.Fatalf("queued replies lost: %s", got.Result)
+	}
+	// Collected once only
+	msg, reply = listenMsg(2)
+	mm.Update(msg)
+	select {
+	case r := <-reply:
+		t.Fatalf("replies handed out twice: %s", r.Result)
+	default:
+	}
+}
+
+func TestChatDoneClosesIt(t *testing.T) {
+	m := fakeModel(t, aiWatch)
+	m, _ = ask(t, m, "say", map[string]string{"text": "Hi"})
+	msg, reply := listenMsg(3)
+	var mm tea.Model = m
+	mm, _ = mm.Update(msg)
+	typeAndSend(t, mm.(Model), "/done")
+	if got := <-reply; !strings.Contains(string(got.Result), `"status":"closed"`) {
+		t.Fatalf("got %s", got.Result)
+	}
+}
+
+func TestChatNeedsAccess(t *testing.T) {
+	m := fakeModel(t, aiOff)
+	if _, r := ask(t, m, "say", map[string]string{"text": "Hi"}); !strings.Contains(r.Error, "pressing m") {
+		t.Fatalf("say while off: %+v", r)
+	}
+	msg, reply := listenMsg(1)
+	var mm tea.Model = m
+	mm.Update(msg)
+	if r := <-reply; !strings.Contains(r.Error, "pressing m") {
+		t.Fatalf("listen while off: %+v", r)
+	}
+}
+
+func TestConsentWhenAnAgentOpensKalango(t *testing.T) {
+	m := fakeModel(t, aiOff).WithAIRequest()
+	if _, r := ask(t, m, "state", nil); !strings.Contains(r.Error, "asking the person") {
+		t.Fatalf("state during consent: %+v", r)
+	}
+	if !strings.Contains(plain(m.screen()), "An AI opened kalango") {
+		t.Fatal("no consent question on screen")
+	}
+	// Other keys do nothing until the person answers
+	var mm tea.Model = m
+	mm, _ = mm.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("4")})
+	if mm.(Model).section != 0 || !mm.(Model).consent {
+		t.Fatal("keys went through during the consent question")
+	}
+	mm, _ = mm.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("d")})
+	if m := mm.(Model); m.consent || m.ai != aiDrive {
+		t.Fatalf("consent %v ai %v", m.consent, m.ai)
+	}
+}

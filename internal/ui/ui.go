@@ -17,6 +17,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/go-nick/kalango-tui/internal/control"
 	"github.com/go-nick/kalango-tui/internal/inventory"
 	"github.com/go-nick/kalango-tui/internal/update"
 )
@@ -106,6 +107,8 @@ type Model struct {
 	lastPreview   *update.Preview // the latest dry run, for agents
 	lastPreviewAt time.Time
 	reportText    string // the open report, as drawn
+	chat          chat   // talking with the AI agent
+	consent       bool   // an agent opened kalango and the person hasn't answered yet
 	all           bool
 	width         int
 	height        int
@@ -124,7 +127,14 @@ func New(control string) Model {
 	s := spinner.New()
 	s.Spinner = spinner.MiniDot
 	s.Style = lipgloss.NewStyle().Foreground(neon)
-	return Model{spinner: s, requiredBy: map[string][]string{}, started: time.Now(), water: newWater(0, 0), control: control}
+	return Model{spinner: s, requiredBy: map[string][]string{}, started: time.Now(), water: newWater(0, 0), control: control, chat: chat{input: newChatInput()}}
+}
+
+// WithAIRequest starts kalango by asking the person whether the AI that opened it
+// may drive, watch, or nothing. Agents open kalango this way (kalango --ask-ai).
+func (m Model) WithAIRequest() Model {
+	m.consent = true
+	return m
 }
 
 func (m Model) Init() tea.Cmd {
@@ -242,6 +252,9 @@ const sidebarW = 23
 func (m Model) body() (int, int) {
 	w := m.width - sidebarW - 3 - 4 // gap, outer padding, border and padding
 	h := m.height - 6               // header, AI strip, footer, border
+	if m.chat.visible {
+		h -= chatHeight
+	}
 	return max(w, 20), max(h, 5)
 }
 
@@ -363,6 +376,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case ControlMsg:
+		// Listening waits for the person; it's answered later, from submit
+		if msg.Req.Method == "listen" {
+			if err := m.chatAllowed(); err != "" {
+				msg.Reply <- control.Response{ID: msg.Req.ID, Error: err}
+				return m, nil
+			}
+			m.listen(msg)
+			return m, nil
+		}
 		mm, cmd, resp := m.handleControl(msg.Req)
 		msg.Reply <- resp
 		return mm, cmd
@@ -395,11 +417,35 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.KeyMsg:
+		// An agent opened kalango: the person decides first
+		if m.consent {
+			switch msg.String() {
+			case "d":
+				m.ai, m.consent = aiDrive, false
+				m.record("you", "let the AI drive")
+			case "w":
+				m.ai, m.consent = aiWatch, false
+				m.record("you", "let the AI watch")
+			case "n", "esc":
+				m.ai, m.consent = aiOff, false
+				m.record("you", "kept AI access off")
+			case "ctrl+c":
+				return m, tea.Quit
+			}
+			return m, nil
+		}
 		if m.inv == nil {
 			if key.Matches(msg, keys.quit) {
 				return m, tea.Quit
 			}
 			return m, nil
+		}
+		// Typing in the chat
+		if m.chat.focused && m.password == nil {
+			if msg.String() == "ctrl+c" {
+				return m, tea.Quit
+			}
+			return m.chatKey(msg)
 		}
 		// A button's plan is open: only going back or quitting
 		// Typing the root password
@@ -471,6 +517,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.openSection((m.section + len(sections) - 1) % len(sections))
 				m.record("you", "opened "+sections[m.section].name)
 				return m, m.requiredByCmd()
+			case msg.String() == "t":
+				return m, m.toggleChat()
 			case msg.String() == "m":
 				m.ai = (m.ai + 1) % 3
 				m.record("you", "set AI access to "+m.ai.String())
@@ -772,6 +820,8 @@ func (m Model) page() string {
 	s := sections[m.section]
 	var content string
 	switch {
+	case m.consent:
+		content = consentView(width)
 	case m.running != nil:
 		content = m.runningView(width)
 	case m.password != nil:
@@ -810,7 +860,11 @@ func (m Model) page() string {
 func (m Model) footer() string {
 	k := func(keys, what string) string { return keyStyle.Render(keys) + " " + helpStyle.Render(what) }
 	var parts []string
-	if m.running != nil {
+	if m.consent {
+		parts = []string{k("d", "let it drive"), k("w", "let it watch"), k("n", "keep it off")}
+	} else if m.chat.focused && m.password == nil {
+		parts = []string{k("enter", "send"), k("/done", "end the chat"), k("esc", "back to kalango")}
+	} else if m.running != nil {
 		parts = []string{k("esc", "cancel")}
 	} else if m.password != nil {
 		parts = []string{k("enter", "check the password"), k("esc", "cancel")}
@@ -828,7 +882,7 @@ func (m Model) footer() string {
 		if len(sections[m.section].cats) > 0 {
 			parts = append(parts, k("↑↓", "move"), k("/", "filter"), k("a", "all packages"))
 		}
-		parts = append(parts, k("m", "AI: "+m.ai.String()), k("r", "refresh"), k("w", "waves: "+m.water.mode.String()), k("q", "quit"))
+		parts = append(parts, k("t", "chat"), k("m", "AI: "+m.ai.String()), k("r", "refresh"), k("w", "waves: "+m.water.mode.String()), k("q", "quit"))
 	}
 	// Narrow terminal: drop the least needed hints, keep quit
 	line := strings.Join(parts, helpStyle.Render("  ·  "))
@@ -868,8 +922,14 @@ func (m Model) screen() string {
 		wait := fmt.Sprintf("%s asking zypper and rpm what's installed… %s", m.spinner.View(), helpStyle.Render(time.Since(m.started).Truncate(time.Second).String()))
 		return page.Render(m.header() + "\n\n" + lipgloss.NewStyle().Padding(0, 2).Render(wait))
 	}
-	_, height := m.body()
-	body := lipgloss.JoinHorizontal(lipgloss.Top, m.sidebar(height), " ", m.page())
+	width, height := m.body()
+	right := m.page()
+	sideHeight := height
+	if m.chat.visible {
+		right = lipgloss.JoinVertical(lipgloss.Left, right, m.chatView(width+2))
+		sideHeight += chatHeight
+	}
+	body := lipgloss.JoinHorizontal(lipgloss.Top, m.sidebar(sideHeight), " ", right)
 	return page.Render(lipgloss.JoinVertical(lipgloss.Left,
 		m.header(), m.aiStrip(), lipgloss.NewStyle().Padding(0, 1).Render(body), m.footer()))
 }
@@ -1022,4 +1082,19 @@ func (m Model) runningView(width int) string {
 func progressBar(percent, width int) string {
 	filled := width * min(max(percent, 0), 100) / 100
 	return okStyle.Render(strings.Repeat("━", filled)) + helpStyle.Render(strings.Repeat("━", width-filled))
+}
+
+// consentView asks the person what the AI that opened kalango may do.
+func consentView(width int) string {
+	return strings.Join([]string{
+		titleStyle.Render("An AI opened kalango"),
+		"",
+		valueStyle.Width(width).Render("It asks to see what kalango shows and to work through it with you. You'll see every step it takes, and it can never type or see your password."),
+		"",
+		keyStyle.Render("[d]") + valueStyle.Render(" let it drive: open sections, run actions, talk with you here"),
+		keyStyle.Render("[w]") + valueStyle.Render(" let it watch: read what's on screen and talk with you, nothing else"),
+		keyStyle.Render("[n]") + valueStyle.Render(" keep it off"),
+		"",
+		helpStyle.Width(width).Render("You can change this any time with m."),
+	}, "\n")
 }

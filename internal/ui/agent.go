@@ -125,6 +125,7 @@ type State struct {
 	ReadAt           time.Time     `json:"readAt,omitzero"`
 	RecentActivities []activity    `json:"recentActivities"`
 	Buttons          []buttonBrief `json:"buttons"`
+	Chat             chatBrief     `json:"chat"`
 }
 
 type pkgBrief struct {
@@ -149,6 +150,13 @@ type counts struct {
 	YourAppsUpdates  int `json:"yourAppsUpdates"`
 }
 
+type chatBrief struct {
+	Visible      bool `json:"visible"`
+	Closed       bool `json:"closed"` // the person typed /done
+	Messages     int  `json:"messages"`
+	PersonTyping bool `json:"personTyping"`
+}
+
 type buttonBrief struct {
 	Key   string `json:"key"`
 	Label string `json:"label"`
@@ -171,7 +179,11 @@ func (m Model) state() State {
 		}
 		s.Selected = &pkgBrief{p.Name, p.Version, p.Category.String(), status}
 	}
+	s.Chat = chatBrief{Visible: m.chat.visible, Closed: m.chat.closed, Messages: len(m.chat.messages), PersonTyping: m.chat.focused && m.chat.input.Value() != ""}
 	switch {
+	case m.consent:
+		s.Screen = "consent"
+		s.WaitingFor = "the person to decide whether the AI may drive, watch or nothing"
 	case m.running != nil:
 		s.Screen = "running"
 		s.Running = &runBrief{"DUP --dry-run", m.running.step, m.running.percent, int(time.Since(m.running.started).Seconds())}
@@ -229,10 +241,11 @@ func (m Model) handleControl(req control.Request) (Model, tea.Cmd, control.Respo
 		resp.Result, _ = json.Marshal(v)
 		return m, nil, resp
 	}
-	if m.ai == aiOff {
-		return fail("AI access is off in kalango. The person at the computer can allow it by pressing m in kalango")
+	if err := m.chatAllowed(); err != "" {
+		return fail("%s", err)
 	}
-	reading := map[string]bool{"state": true, "inventory": true, "report": true}
+	// Reading and talking need watch; changing anything needs drive
+	reading := map[string]bool{"state": true, "inventory": true, "report": true, "say": true}
 	if !reading[req.Method] && m.ai != aiDrive {
 		return fail("kalango lets the AI watch but not drive. The person at the computer can allow driving by pressing m in kalango")
 	}
@@ -257,6 +270,17 @@ func (m Model) handleControl(req control.Request) (Model, tea.Cmd, control.Respo
 	switch req.Method {
 	case "state":
 		return ok(m.state())
+
+	case "say":
+		var p struct {
+			Text string `json:"text"`
+		}
+		json.Unmarshal(req.Params, &p)
+		if strings.TrimSpace(p.Text) == "" {
+			return fail("say needs some text")
+		}
+		m.say(p.Text)
+		return ok(map[string]string{"shown": "The person sees your message in kalango's chat. Use listen to wait for the reply."})
 
 	case "inventory":
 		var out []inventory.Package
@@ -393,6 +417,17 @@ func (m Model) handleControl(req control.Request) (Model, tea.Cmd, control.Respo
 		return ok(m.state())
 	}
 	return fail("unknown method %q", req.Method)
+}
+
+// chatAllowed says why an agent may not read or talk right now, or "" if it may.
+func (m Model) chatAllowed() string {
+	switch {
+	case m.consent:
+		return "kalango is asking the person whether the AI may drive, watch or nothing; try again in a few seconds"
+	case m.ai == aiOff:
+		return "AI access is off in kalango. The person at the computer can allow it by pressing m in kalango"
+	}
+	return ""
 }
 
 // closeScreens closes a plan or report, back to the section.
