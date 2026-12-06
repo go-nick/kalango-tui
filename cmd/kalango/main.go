@@ -3,6 +3,7 @@
 //	kalango                       open the app
 //	kalango inventory [--json]    print what's installed
 //	kalango dup --dry-run --json  print what an update would change
+//	kalango mcp                   let AI agents see and drive the open app (MCP over stdio)
 //	kalango --version
 package main
 
@@ -17,6 +18,7 @@ import (
 
 	"github.com/go-nick/kalango-tui/internal/control"
 	"github.com/go-nick/kalango-tui/internal/inventory"
+	kmcp "github.com/go-nick/kalango-tui/internal/mcp"
 	"github.com/go-nick/kalango-tui/internal/ui"
 	"github.com/go-nick/kalango-tui/internal/version"
 )
@@ -48,6 +50,8 @@ func run(args []string) error {
 			return fmt.Errorf("usage: kalango dup --dry-run --json")
 		}
 		return dryRunCmd()
+	case "mcp":
+		return kmcp.Serve(context.Background())
 	}
 	return fmt.Errorf("unknown command %q; see kalango --help", args[0])
 }
@@ -57,6 +61,7 @@ const usage = `kalango shows what's installed on a kalango machine and helps kee
   kalango                       open the app
   kalango inventory [--json]    print what's installed
   kalango dup --dry-run --json  print what an update would change (asks for the root password)
+  kalango mcp                   let AI agents see and drive the open app (MCP over stdio)
   kalango --version
 `
 
